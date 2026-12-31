@@ -7,6 +7,7 @@
 // parameters, which the add-on's window shows as sliders and saves.
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +43,11 @@ bool read_preset_params(const std::string &preset_path, std::vector<ShaderParam>
 // the base value drop out.
 std::vector<std::pair<std::string, float>> param_overrides(const std::vector<ShaderParam> &current,
                                                            const std::vector<ShaderParam> &base);
+
+// Returns `params` with the values in `values` (name, value) in place of the current ones.
+// The add-on sets some parameters itself on HDR outputs; with the user's own values given
+// here, param_overrides() saves those and never the add-on's.
+std::vector<ShaderParam> with_values(std::vector<ShaderParam> params, const std::map<std::string, float> &values);
 
 // The graphics APIs a ShaderChain can be compiled for (librashader has a runtime for each).
 enum class GraphicsApi
@@ -98,6 +104,14 @@ struct ChainImage
     uint32_t width = 0, height = 0; // its size in pixels
 };
 
+// What a chain tells HDR shaders about the output. The defaults are for SDR; other shaders
+// never read these.
+struct ChainColor
+{
+    uint32_t color_space = 0;    // 0 = SDR, 1 = HDR10 (librashader's LIBRA_COLOR_SPACE)
+    float brightness_nits = 200; // paper white
+};
+
 // A RetroArch preset compiled by librashader for one device, plus its parameters.
 // create() loads and compiles a preset, frame() draws it, set_param() changes a parameter
 // while it runs. Needs librashader loaded first (libra::load in librashader_api.h). The
@@ -136,10 +150,10 @@ public:
     // the recording state on Vulkan; unused on OpenGL and Direct3D 9. Direct3D 9 draws on
     // the device given to create(); OpenGL uses the context current on the calling thread
     // (the one the chain was created with). Returns false and sets `error` if no preset is
-    // loaded or librashader returns an error.
+    // loaded or librashader returns an error. `color` is for HDR shaders.
     // Do not rely on the rest of `output` being kept: librashader clears all of it.
     bool frame(uint64_t commands, const ChainImage &input, const ChainImage &output, int x, int y, int w, int h,
-               uint64_t frame_count, std::string &error);
+               uint64_t frame_count, std::string &error, const ChainColor &color = {});
 
     // Sets parameter `name` of the loaded preset to `value`, from the next frame() on,
     // and updates it in params(). Returns false if no preset is loaded (leaving `error`

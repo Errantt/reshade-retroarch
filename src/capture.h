@@ -14,3 +14,9 @@
 // content, so different versions never mix) and later calls return the same path. Returns an empty
 // string and sets `error` if the files cannot be written.
 std::string capture_preset_path(bool shader_model_3, std::string &error);
+
+// The same for the HDR versions: the capture preset for games whose output is HDR
+// (capture_hdr.slang), and the preset of the last step, which turns the user's shader's
+// result into what the HDR output holds (output_hdr.slang).
+std::string capture_hdr_preset_path(std::string &error);
+std::string output_hdr_preset_path(std::string &error);

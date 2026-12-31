@@ -26,7 +26,9 @@ SUPPORTED = {
     ("d3d9", "rgba8", False),
     ("d3d10", "rgba8", False), ("d3d10", "rgba8srgb", False), ("d3d10", "rgb10a2", False),
     ("d3d11", "rgba8", False), ("d3d11", "rgba8srgb", False), ("d3d11", "rgb10a2", False), ("d3d11", "rgb10a2", True),
+    ("d3d11", "rgba16f", False),
     ("d3d12", "rgba8", False), ("d3d12", "rgb10a2", False), ("d3d12", "rgb10a2", True),
+    ("d3d12", "rgba16f", False),
     ("opengl", "rgba8", False),
     ("vulkan", "rgba8", False),
 }
@@ -34,7 +36,7 @@ SUPPORTED = {
 # must either work byte for byte or report unsupported.
 OPTIONAL = {("vulkan", "rgba8srgb", False), ("vulkan", "rgb10a2", False), ("vulkan", "rgb10a2", True)}
 APIS = ["d3d9", "d3d10", "d3d11", "d3d12", "opengl", "vulkan"]
-FORMATS = [("rgba8", False), ("rgba8srgb", False), ("rgb10a2", False), ("rgb10a2", True)]
+FORMATS = [("rgba8", False), ("rgba8srgb", False), ("rgb10a2", False), ("rgb10a2", True), ("rgba16f", False)]
 WARP_APIS = {"d3d10", "d3d11", "d3d12"}
 
 
@@ -53,6 +55,9 @@ def main():
     ap.add_argument("--work", default=os.path.join(REPO, "out", "host-selftest"))
     ap.add_argument("--warp", action="store_true")
     ap.add_argument("--warp-only", action="store_true")
+    ap.add_argument("--mark-hdr", action="store_true",
+                    help="without an HDR display: only pretend to turn HDR on (see testhost/main.cpp)")
+    ap.add_argument("--api", choices=APIS, help="test only this API")
     args = ap.parse_args()
     work = os.path.abspath(args.work)
     os.makedirs(work, exist_ok=True)
@@ -84,20 +89,29 @@ def main():
     runs = [] if args.warp_only else [(api, fmt, hdr, False) for api in APIS for fmt, hdr in FORMATS]
     if args.warp or args.warp_only:
         runs += [(api, fmt, hdr, True) for api in APIS if api in WARP_APIS for fmt, hdr in FORMATS]
+    # A game turning HDR on and off while running: starts as SDR, see `switches`.
+    runs += [(api, "switch", True, warp) for api, _, hdr, warp in runs if api in ("d3d11", "d3d12") and hdr]
+    runs = [r for r in runs if args.api in (None, r[0])]
+    switches = ["--output", "3:hdr10", "--output", "12:scrgb", "--output", "22:sdr", "--output", "37:scrgb"]
 
     failed = 0
     for api, fmt, hdr, warp in runs:
         label = f"{api:6} {fmt:9} {'hdr10' if hdr else '':5} {'warp' if warp else '':4}"
         tag = f"{api}_{fmt}{'_hdr10' if hdr else ''}{'_warp' if warp else ''}"
-        cmd = [host, "--api", api, "--format", fmt, "--frames", "45", "--size", "1920x1080"] + script
-        if hdr:
+        switch = fmt == "switch"
+        cmd = [host, "--api", api, "--format", "rgba8" if switch else fmt, "--frames", "45", "--size", "1920x1080"] + script
+        if switch:
+            cmd += switches
+        elif hdr:
             cmd += ["--hdr10", "1"]
+        if args.mark_hdr:
+            cmd += ["--mark-hdr", "1"]
         if warp:
             cmd += ["--warp", "1"]
         for f in shots:
             cmd += ["--selfshot", f"{f}:{p(f'shot_{tag}_{f}.png')}"]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        expected_ok = (api, fmt, hdr) in SUPPORTED
+        expected_ok = switch or (api, fmt, hdr) in SUPPORTED
         optional = (api, fmt, hdr) in OPTIONAL
         if r.returncode == 3:
             ok = not expected_ok

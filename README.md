@@ -1,4 +1,11 @@
-# RetroArch Shaders for ReShade
+# RetroArch Shaders for ReShade (HDR fork)
+
+> **Unofficial fork** of [reshade-retroarch](https://github.com/Jorl17/reshade-retroarch) by
+> João Ricardo Lourenço, who made the add-on. This fork adds HDR output on Direct3D 11 and 12,
+> for shaders such as Sony Megatron. It is not affiliated with or endorsed by the original
+> project, the shader authors, or ReShade. Please report problems with it here, not there.
+>
+> **Pre-release:** tried in one real HDR game so far (Mina the Hollower with a RenoDX mod).
 
 A ReShade add-on that runs **unmodified RetroArch shader presets** (`.slangp`) on
 Direct3D 11, Direct3D 12, OpenGL and Vulkan games (Direct3D 9: experimental), through
@@ -15,7 +22,7 @@ as HD side art, are left alone.
 1. Install [ReShade](https://reshade.me) **with full add-on support** for the game
    (tested with ReShade 6.8.0).
 2. Download `RetroArchShaders-<version>.zip` from
-   [Releases](https://github.com/Jorl17/reshade-retroarch/releases) and extract it into
+   [Releases](../../releases) and extract it into
    the game's folder, next to its `.exe`.
 3. Put shaders in `retroarch-shaders\`, for example the
    [libretro slang-shaders](https://github.com/libretro/slang-shaders). An installed
@@ -100,9 +107,33 @@ The resolution in use is wrong. Same fix as above.
 
 - **HDR screen, SDR game:** yes. This is the usual case: Windows shows the game's normal
   picture on the HDR screen, and the add-on works on that picture.
-- **HDR content** (the game's own HDR option turned on): no. RetroArch shaders are
-  written for SDR, so the add-on leaves the picture untouched and shows a message. Turn the
-  game's HDR option off.
+- **HDR content** (the game's own HDR option, a RenoDX or Luma mod, or ReShade AutoHDR):
+  yes, on Direct3D 11 and 12. The picture stays HDR. The add-on never turns HDR on itself.
+
+HDR shaders such as Sony Megatron (`hdr/` in slang-shaders) write HDR directly. Shaders
+made for SDR also work: the add-on shows them an SDR version of the picture and turns the
+result back into HDR.
+
+An **HDR** section appears in the window while the game's output is HDR:
+
+- **Game peak brightness** and **Game paper white**: enter the values you use in the game or
+  in the HDR mod. RenoDX calls paper white "Game Brightness".
+- **Output white:** raise it above the paper white to make up for the light that masks and
+  scanlines take. By default, brightness stays the same.
+- **SDR shader conversion:** *Linear* works like RetroArch and keeps scanlines and masks at
+  their right strength. *Curve* shows the shader a brighter picture, but highlights lose more
+  light to the shader.
+
+- **Advanced:** *SDR gamma*, and *Shader output*. If an SDR shader looks badly wrong (the
+  Scanline Classic presets, for example), set *Shader output* to **SDR**: those presets
+  declare an HDR format but write SDR.
+
+HDR shaders get their brightness settings (`hcrt_max_nits` and so on) from this section, so
+those sliders are greyed out. Your own values for them are kept for SDR.
+
+**With ReShade AutoHDR:** set **Picture from the game** to **SDR** and turn the AutoHDR
+*effect* off (keep its add-on, which switches the output to HDR). Otherwise the picture is
+converted twice.
 
 ### My game uses Direct3D 12 and nothing happens
 
@@ -127,8 +158,9 @@ The RetroArch Shaders window and `ReShade.log` show what is happening.
 | `librashader.dll could not be loaded: install ...` | Install the runtime in the message (links under [Install](#install)). |
 | `Paused: ReShade is not rendering effects` | Effects are toggled off, or `reshade-shaders\Shaders\RetroArchShaders.fx` is missing. |
 | `Waiting: looking for the game's pixels` | Needs a scene with detail. Use **Fixed** if it never finds one. |
+| `unsupported back buffer format ... for this HDR output` | The game's HDR format is not HDR10 or scRGB. Turn the game's HDR option off. |
 | Red error under the shader name | The preset failed to load. Check it in RetroArch. |
-| `HDR output is not supported yet` | Turn the game's HDR option off. |
+| `HDR output is not supported yet` | The game uses an HDR format or a graphics API that the add-on cannot use for HDR (see Limitations). Turn the game's HDR option off. |
 | `Direct3D 12 needs dxcompiler.dll and dxil.dll` | Add Microsoft's DirectX Shader Compiler: step 4 of [Install](#install). |
 | `... is not supported yet` | The game uses a graphics API the add-on does not support yet (see Limitations). |
 | `Vulkan: could not find ...` or `Vulkan: the game's Vulkan queue could be in several ...` | The add-on could not find what it needs on the game's GPU (see Limitations). Please report it with `ReShade.log`. |
@@ -143,7 +175,11 @@ The RetroArch Shaders window and `ReShade.log` show what is happening.
   game, it leaves it untouched and shows why.
 - On Vulkan, each preset reload uses a little GPU memory that is only freed when the game
   closes.
-- No HDR content (see FAQ).
+- HDR content works only on Direct3D 11 and 12, as HDR10 or scRGB.
+- Megatron v1 in its default "colour accurate" mode, and Adamant, are dimmer than the game by
+  design. Raise **Output white** to make up for it.
+- Megatron v1 also shows very bright, saturated colours (fire, neon) dimmer and slightly
+  shifted. Megatron v2 does not have this limit.
 - Automatic detection needs sharp pixels. For smoothly upscaled games, use **Fixed**.
 - Bezel shaders only cover the game area.
 
@@ -167,13 +203,17 @@ fetches the pinned `librashader.dll`.
 | `python tests/host_selftest.py` | The test host (a stand-in game for D3D9/10/11/12, OpenGL and Vulkan) shows its pictures byte for byte on every API and format. |
 | `out/build/files_test`, `out/build/params_test` | Preset files, discovery, saving parameters. |
 | `python tests/e2e.py ...` | The add-on inside real ReShade, on each graphics API. |
+| `python tests/e2e_hdr.py ...` | The same with HDR output: brightness in nits, on Direct3D 11 and 12. |
+| `python tests/hdr_shaders.py ...` | The HDR conversion shaders, rendered offline. |
+| `out/build/hdr_test` | HDR maths and settings, and which shaders count as HDR. |
 | `python tests/compat_sweep.py ...` | Loads every preset in a shader folder. |
 
 ### What CI runs
 
-CI runs all of the above, but the end-to-end test only on OpenGL: CI machines have no
+CI runs the tests above except `params_test`, `compat_sweep.py`, `hdr_shaders.py` and
+`e2e_hdr.py`, and runs `e2e.py` only on OpenGL: CI machines have no
 GPU, and ReShade does not run on the software Direct3D and Vulkan drivers there. Before a
-release, run the end-to-end test on a PC with a GPU, from a normal prompt (the Vulkan part
+release, run the end-to-end tests on a PC with a GPU, from a normal prompt (the Vulkan part
 does not work as administrator):
 
 ```

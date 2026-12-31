@@ -136,6 +136,19 @@ int wmain(int argc, wchar_t **argv)
     // preset on the companion's #reference line. param_overrides(current, mid_params) returns what
     // Save would write: every parameter whose value differs from the referenced preset's.
 
+    // Parameters the add-on sets on HDR outputs are saved with the user's value: not at all
+    // when the user never changed them, else as the user set them.
+    {
+        std::vector<ShaderParam> now, from;
+        read_preset_params(utf8_from_path(companion), now, err);
+        read_preset_params(utf8_from_path(dir / L"mid.slangp"), from, err);
+        for (ShaderParam &p : now)
+            p.value = 9.0f; // both set by the add-on
+        const auto saved = as_map(param_overrides(with_values(now, {{"alpha", 0.125f}, {"beta", 2.0f}}), from));
+        check(saved.size() == 1 && saved.count("alpha") && close_to(saved.at("alpha"), 0.125f),
+              "values set by the add-on are not saved");
+    }
+
     // Save without touching anything: only the companion's own override is kept.
     std::vector<ShaderParam> current, mid_params;
     read_preset_params(utf8_from_path(companion), current, err);

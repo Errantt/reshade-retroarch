@@ -1,6 +1,7 @@
 // Direct3D 11 backend of the test host (see backend.h): a DXGI swap chain on a D3D11
 // device; pictures are uploaded once as textures and copied into the back buffer.
 #include "backend.h"
+#include "dxgi_output.h"
 
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -24,7 +25,8 @@ void release(T *&p)
 // The DXGI format used for back buffers and pictures of format `f`.
 DXGI_FORMAT dxgi_format(Format f)
 {
-    return f == Format::rgb10a2     ? DXGI_FORMAT_R10G10B10A2_UNORM
+    return f == Format::rgba16f     ? DXGI_FORMAT_R16G16B16A16_FLOAT
+           : f == Format::rgb10a2   ? DXGI_FORMAT_R10G10B10A2_UNORM
            : f == Format::rgba8srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
                                     : DXGI_FORMAT_R8G8B8A8_UNORM;
 }
@@ -90,22 +92,8 @@ public:
             error = "D3D11CreateDeviceAndSwapChain failed " + std::to_string(hr);
             return false;
         }
-        if (o.hdr10)
-        {
-            IDXGISwapChain3 *swap3 = nullptr;
-            HRESULT ch = swap_->QueryInterface(IID_PPV_ARGS(&swap3));
-            if (SUCCEEDED(ch))
-            {
-                ch = swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
-                swap3->Release();
-            }
-            if (FAILED(ch))
-            {
-                error = "HDR10 colour space not available";
-                unsupported = true;
-                return false;
-            }
-        }
+        if (o.hdr10 || o.format == Format::rgba16f)
+            return declare_output(swap_, o.format, o.hdr10, o.mark_hdr, error, unsupported);
         return true;
     }
 
@@ -119,6 +107,22 @@ public:
             return false;
         }
         return true;
+    }
+
+    bool set_output(Format f, bool hdr10, UINT w, UINT h, std::string &error, bool &unsupported) override
+    {
+        for (auto &[img, tex] : textures_) // they have the old format
+            tex->Release();
+        textures_.clear();
+        ctx_->ClearState();
+        ctx_->Flush();
+        if (FAILED(swap_->ResizeBuffers(0, w, h, dxgi_format(f), 0)))
+        {
+            error = "ResizeBuffers failed";
+            return false;
+        }
+        o_.format = f;
+        return declare_output(swap_, f, hdr10, o_.mark_hdr, error, unsupported);
     }
 
     bool draw(const Image *img, std::string &error) override
@@ -219,7 +223,7 @@ private:
         td.Usage = D3D11_USAGE_IMMUTABLE;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         const std::vector<uint8_t> bytes = encode(img, o_.format, false);
-        const D3D11_SUBRESOURCE_DATA init = {bytes.data(), img.w * 4, 0};
+        const D3D11_SUBRESOURCE_DATA init = {bytes.data(), img.w * pixel_size(o_.format), 0};
         ID3D11Texture2D *tex = nullptr;
         if (FAILED(dev_->CreateTexture2D(&td, &init, &tex)))
             return nullptr;

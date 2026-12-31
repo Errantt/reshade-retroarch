@@ -45,6 +45,10 @@ jobs:
         shell: bash
         run: out/build/files_test.exe
 
+      - name: HDR maths and settings tests
+        shell: bash
+        run: out/build/hdr_test.exe
+
       # The add-on inside ReShade, on OpenGL with Mesa's software driver. Direct3D and Vulkan
       # are only tested locally: this machine has no GPU, ReShade does not run on Windows'
       # software Direct3D devices, and ReShade 6.8.0 crashes on Mesa's software Vulkan
@@ -115,4 +119,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/package/*.zip --generate-notes
+        run: |
+          # Tags such as v0.1.0-hdr.1 are pre-releases.
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$GITHUB_REF_NAME" out/package/*.zip --generate-notes $pre

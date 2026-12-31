@@ -39,6 +39,13 @@ Copyright (c) 2014-2025 Omar Cornut. The full text is in `licenses/imgui-MIT.txt
 used only to build the test host): **Apache-2.0 OR MIT**, Copyright The Khronos Group
 Inc. The full text is in `third_party/vulkan/LICENSE.md`.
 
+## Credits for the HDR support
+
+The add-on works out the reverse of the highlight curves in the Sony Megatron and Adamant
+shaders, so that the game's brightness comes back after they have run. No shader code is
+included. **Sony Megatron Colour Video Monitor** is by Major Pain The Cactus, in
+[libretro/slang-shaders](https://github.com/libretro/slang-shaders).
+
 ## Shaders
 
 No shaders are included. RetroArch shader presets keep their own licences. For example,

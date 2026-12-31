@@ -5,6 +5,10 @@
                         --native <native frame .png, e.g. 424x240>
                         [--apis d3d11,d3d12,...] [--build out/build] [--work out/e2e]
                         [--vulkan-validation <folder with VkLayer_khronos_validation.json>]
+                        [--only main,formats,exact,missing]
+
+--only runs just the named parts, so they can run side by side with different --work
+folders: main is cases 1-6, formats 7, 8 and 10, exact E1-E3, missing 9 and 11.
 
 The "game" is the test host (testhost/, a stand-in that shows PNG pictures through the
 chosen graphics API without changing a pixel). For each API, ReShade is installed next
@@ -19,8 +23,8 @@ Scenario, the same on every API:
   3. switch to another, then drop a .slangp next to it  -> untouched, then hot-reloaded (4)
   5. game switches to 4:3 pillarbox with HD side art    -> new grid, side art untouched
   6. back buffer resized to 1080p                       -> the shader's output
-Separate runs: 7. 10-bit back buffer, 8. HDR10 output, 10. sRGB back buffer, and
-9. librashader.dll missing. A format the host cannot draw on an API is reported as n/a.
+Separate runs: 7. 10-bit back buffer, 8. HDR10 output on the APIs without HDR support
+(untouched; e2e_hdr.py tests Direct3D 11 and 12), 10. sRGB back buffer, and 9. librashader.dll missing. A format the host cannot draw on an API is reported as n/a.
 On Direct3D 12 also 11: DirectX's shader compiler missing (untouched, no crash).
 
 Exact runs (E1-E3), on supported APIs: the same frames with tests/presets/nearest.slangp,
@@ -123,6 +127,23 @@ def load(path):
     return np.asarray(Image.open(path).convert("RGB")).astype(int)
 
 
+def read_raw(path):
+    """Reads an HDR frame saved by TestCapture (tools/test_capture_addon.cpp, write_raw).
+    Returns its brightness in nits as an array of height x width x 3, in Rec.709 colours
+    for scRGB frames (16-bit float) and in Rec.2020 for HDR10 frames (10-bit, PQ)."""
+    with open(path, "rb") as f:
+        w, h, fmt = np.frombuffer(f.read(12), "<u4")
+        data = f.read()
+    if fmt == 10:  # R16G16B16A16_FLOAT
+        return np.frombuffer(data, "<f2").reshape(h, w, 4)[:, :, :3].astype(float) * 80
+    if fmt != 24:  # R10G10B10A2_UNORM
+        raise ValueError(f"{path}: format {fmt} is not an HDR format")
+    v = np.frombuffer(data, "<u4").reshape(h, w)
+    signal = np.stack([v & 1023, (v >> 10) & 1023, (v >> 20) & 1023], -1) / 1023
+    p = signal ** (1 / 78.84375)
+    return 10000 * (np.maximum(p - 0.8359375, 0) / (18.8515625 - 18.6875 * p)) ** (1 / 0.1593017578125)
+
+
 def compare(a, b):
     """Compares two PNGs byte for byte. Returns (ok, description)."""
     A, B = load(a), load(b)
@@ -209,9 +230,12 @@ def prepare_common(args, common):
             r = subprocess.run([os.path.join(common, "render_png.exe"), os.path.join(common, companion),
                                 os.path.join(common, name + ".png"), os.path.join(common, prefix + name + ".png"),
                                 *extra], capture_output=True, text=True, cwd=common)
-            if r.returncode == 0:
+            if r.returncode == 0 and load(os.path.join(common, prefix + name + ".png")).max() > 0:
                 continue
-            message = f"offline render of {name} with {companion} {extra} failed: {(r.stdout + r.stderr).strip()}"
+            # A black picture means the shader compiler is broken (Wine's own, for one): the
+            # add-on's frames would be black as well and "match".
+            message = f"offline render of {name} with {companion} {extra} failed or is black: " + \
+                (r.stdout + r.stderr).strip()
             if api == "d3d11":
                 sys.exit(message)
             failed[api] = message
@@ -330,6 +354,9 @@ def run_api(args, api, work, common, results, reference_error=None):
         with open(w("ReShade.log"), encoding="utf-8", errors="ignore") as f:
             return text in f.read()
 
+    def part(name):
+        return name in args.only.split(",")
+
     script = ";".join([
         f"200:shot={w('shots', '1.png')}",
         f"210:preset={w('presets', 'B.ini')}",
@@ -342,25 +369,26 @@ def run_api(args, api, work, common, results, reference_error=None):
         f"1100:shot={w('shots', '5.png')}",
         f"1500:shot={w('shots', '6.png')}",
     ])
-    code, err = host(1550, script, "--image", "0:" + c("full4k.png"), "--image", "750:" + c("pillar4k.png"),
-                     "--resize", "1120:1920x1080", "--image", "1120:" + c("full1080.png"))
-    if code != 0:
-        add(False, "main scenario", f"test host exit {code}: {err}")
-        return
-    shutil.copy(w("ReShade.log"), w("ReShade-run1.log"))
-    check("1 companion present, 4K       ", w("shots", "1.png"), expected("exp_full4k.png"), c("full4k.png"))
-    check("2 no companion                ", w("shots", "2.png"), c("full4k.png"), c("full4k.png"), exact=True)
-    check("3 other preset, no companion  ", w("shots", "3.png"), c("full4k.png"), c("full4k.png"), exact=True)
-    check("4 .slangp dropped in          ", w("shots", "4.png"), expected("exp_full4k.png"), c("full4k.png"))
-    check("5 4:3 pillarbox, HD side art  ", w("shots", "5.png"), expected("exp_pillar4k.png"), c("pillar4k.png"))
-    if os.path.exists(w("shots", "5.png")):
-        s, src = load(w("shots", "5.png")), load(c("pillar4k.png"))
-        ok = bool((s[:, :480] == src[:, :480]).all() and (s[:, 3360:] == src[:, 3360:]).all())
-        add(ok, "5 pillarbox side art untouched", "exact" if ok else "changed")
-    check("6 resized to 1080p            ", w("shots", "6.png"), expected("exp_full1080.png"), c("full1080.png"))
-    if not supported:
-        reason = f"{API_NAMES[api]} is not supported"
-        add(log_has(reason), "  reason in ReShade.log        ", reason)
+    if part("main"):
+        code, err = host(1550, script, "--image", "0:" + c("full4k.png"), "--image", "750:" + c("pillar4k.png"),
+                         "--resize", "1120:1920x1080", "--image", "1120:" + c("full1080.png"))
+        if code != 0:
+            add(False, "main scenario", f"test host exit {code}: {err}")
+            return
+        shutil.copy(w("ReShade.log"), w("ReShade-run1.log"))
+        check("1 companion present, 4K       ", w("shots", "1.png"), expected("exp_full4k.png"), c("full4k.png"))
+        check("2 no companion                ", w("shots", "2.png"), c("full4k.png"), c("full4k.png"), exact=True)
+        check("3 other preset, no companion  ", w("shots", "3.png"), c("full4k.png"), c("full4k.png"), exact=True)
+        check("4 .slangp dropped in          ", w("shots", "4.png"), expected("exp_full4k.png"), c("full4k.png"))
+        check("5 4:3 pillarbox, HD side art  ", w("shots", "5.png"), expected("exp_pillar4k.png"), c("pillar4k.png"))
+        if os.path.exists(w("shots", "5.png")):
+            s, src = load(w("shots", "5.png")), load(c("pillar4k.png"))
+            ok = bool((s[:, :480] == src[:, :480]).all() and (s[:, 3360:] == src[:, 3360:]).all())
+            add(ok, "5 pillarbox side art untouched", "exact" if ok else "changed")
+        check("6 resized to 1080p            ", w("shots", "6.png"), expected("exp_full1080.png"), c("full1080.png"))
+        if not supported:
+            reason = f"{API_NAMES[api]} is not supported"
+            add(log_has(reason), "  reason in ReShade.log        ", reason)
 
     def close(label, shot, expected):
         """10-bit frames go through 10 bits and back: a shader's output is checked within
@@ -376,29 +404,36 @@ def run_api(args, api, work, common, results, reference_error=None):
         n = int((np.abs(A - B) > 1).any(2).sum())
         add(n == 0, label, f"{n} px differ by more than 1")
 
-    code, err = host(300, f"250:shot={w('shots', '7.png')}", "--format", "rgb10a2", "--image", "0:" + c("full4k.png"))
-    if code == 3:
-        na("7 10-bit back buffer          ", f"the host cannot draw it: {err}")
-    else:
-        close("7 10-bit back buffer          ", w("shots", "7.png"),
-              expected("exp_full4k.png") if supported else c("full4k.png"))
+    if part("formats"):
+        code, err = host(300, f"250:shot={w('shots', '7.png')}", "--format", "rgb10a2",
+                         "--image", "0:" + c("full4k.png"))
+        if code == 3:
+            na("7 10-bit back buffer          ", f"the host cannot draw it: {err}")
+        else:
+            close("7 10-bit back buffer          ", w("shots", "7.png"),
+                  expected("exp_full4k.png") if supported else c("full4k.png"))
 
-    code, err = host(300, f"250:shot={w('shots', '8.png')}", "--format", "rgb10a2", "--hdr10", "1",
-                     "--image", "0:" + c("full4k.png"))
-    if code == 3:
-        na("8 HDR10 output                ", f"the host cannot draw it: {err}")
-    else:
-        close("8 HDR10 output untouched      ", w("shots", "8.png"), c("full4k.png"))
-        reason = "HDR output is not supported" if supported else "is not supported"
-        add(log_has(reason), "8 reason in ReShade.log       ", reason)
+        if api in ("d3d11", "d3d12"):
+            code, err = 3, "tests/e2e_hdr.py covers it"
+        else:
+            code, err = host(300, f"250:shot={w('shots', '8.png')}", "--format", "rgb10a2", "--hdr10", "1",
+                             "--image", "0:" + c("full4k.png"))
+            err = f"the host cannot draw it: {err}"
+        if code == 3:
+            na("8 HDR10 output                ", err)
+        else:
+            close("8 HDR10 output untouched      ", w("shots", "8.png"), c("full4k.png"))
+            reason = "HDR output is not supported" if supported else "is not supported"
+            add(log_has(reason), "8 reason in ReShade.log       ", reason)
 
-    code, err = host(300, f"250:shot={w('shots', '10.png')}", "--format", "rgba8srgb", "--image", "0:" + c("full4k.png"))
-    if code == 3:
-        na("10 sRGB back buffer           ", f"the host cannot draw it: {err}")
-    else:
-        check("10 sRGB back buffer           ", w("shots", "10.png"), expected("exp_full4k.png"), c("full4k.png"))
+        code, err = host(300, f"250:shot={w('shots', '10.png')}", "--format", "rgba8srgb",
+                         "--image", "0:" + c("full4k.png"))
+        if code == 3:
+            na("10 sRGB back buffer           ", f"the host cannot draw it: {err}")
+        else:
+            check("10 sRGB back buffer           ", w("shots", "10.png"), expected("exp_full4k.png"), c("full4k.png"))
 
-    if api == "d3d12" and supported:
+    if part("missing") and api == "d3d12" and supported:
         # Without DirectX's shader compiler: untouched, reason logged, and no crash.
         for dll in ["dxcompiler.dll", "dxil.dll"]:
             if os.path.exists(w(dll)):
@@ -413,7 +448,7 @@ def run_api(args, api, work, common, results, reference_error=None):
             for dll in ["dxcompiler.dll", "dxil.dll"]:
                 shutil.copy(os.path.join(args.dxc, dll), work)
 
-    if supported:
+    if part("exact") and supported:
         # Exact runs with the nearest-neighbour preset (see the top of this file).
         exact_script = ";".join([f"1:preset={w('presets', 'N.ini')}", f"200:shot={w('shots', 'E1.png')}",
                                  f"600:shot={w('shots', 'E2.png')}", f"1000:shot={w('shots', 'E3.png')}"])
@@ -422,12 +457,14 @@ def run_api(args, api, work, common, results, reference_error=None):
         if code != 0:
             add(False, "E exact runs                  ", f"test host exit {code}: {err}")
         else:
-            check("E1 exact: 4K                   ", w("shots", "E1.png"), expected("exact_full4k.png"), None, exact=True)
+            check("E1 exact: 4K                   ", w("shots", "E1.png"), expected("exact_full4k.png"), None,
+                  exact=True)
             check("E2 exact: pillarbox, side art  ", w("shots", "E2.png"), expected("exact_pillar4k.png"), None,
                   exact=True)
             check("E3 exact: 1080p                ", w("shots", "E3.png"), expected("exact_full1080.png"), None,
                   exact=True)
 
+    if part("missing") and supported:
         os.remove(w("librashader.dll"))
         host(300, f"250:shot={w('shots', '9.png')}", "--image", "0:" + c("full4k.png"))
         check("9 librashader.dll missing     ", w("shots", "9.png"), c("full4k.png"), c("full4k.png"), exact=True)
@@ -460,6 +497,7 @@ def main():
     ap.add_argument("--vulkan-validation",
                     help="folder with VkLayer_khronos_validation.json (the Vulkan SDK's Bin folder); "
                          "the Vulkan run then also checks every Vulkan call with it")
+    ap.add_argument("--only", default="main,formats,exact,missing", help="the parts to run (see the top of this file)")
     ap.add_argument("--build", default=os.path.join(REPO, "out", "build"))
     ap.add_argument("--work", default=os.path.join(REPO, "out", "e2e"))
     args = ap.parse_args()

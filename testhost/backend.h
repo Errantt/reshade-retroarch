@@ -27,7 +27,17 @@ enum class Format
     rgba8,     // 8 bits per channel, red first in memory (blue first on APIs that only offer that)
     rgba8srgb, // the same bytes, declared to the API as sRGB-encoded
     rgb10a2,   // 10 bits per colour channel, 2 bits of alpha, packed into 32 bits
+    rgba16f,   // 16-bit float, shown as scRGB (HDR: linear light, 1.0 = 80 nits)
 };
+
+// Bytes one pixel of format `f` takes.
+inline UINT pixel_size(Format f)
+{
+    return f == Format::rgba16f ? 8 : 4;
+}
+
+// In rgba16f back buffers, the value a picture's 255 stands for: 12.5 is 1000 nits.
+constexpr float kFloatWhite = 12.5f;
 
 // A test picture: `w` x `h` pixels, 4 bytes each (red, green, blue, alpha), top row first.
 struct Image
@@ -43,6 +53,7 @@ struct Options
     UINT width = 0, height = 0;    // back buffer size in pixels
     Format format = Format::rgba8; // back buffer format
     bool hdr10 = false;            // declare the output as HDR10 (ST.2084), as games with HDR on do
+    bool mark_hdr = false;         // Direct3D 11 and 12: accept HDR output on an SDR display (see main.cpp)
     bool warp = false;             // Direct3D only: use Windows' software renderer instead of the GPU
     int adapter = -1;              // Direct3D 11 only: the GPU to use (DXGI's numbering), -1 for the default
 };
@@ -63,6 +74,15 @@ public:
 
     // Changes the back buffer size to `w` x `h`, like a game switching resolution.
     virtual bool resize(UINT w, UINT h, std::string &error) = 0;
+
+    // Changes the output to format `f`, declared as HDR10 when `hdr10` is set, keeping the
+    // size `w` x `h`: a game turning HDR on or off. `unsupported` is as for init().
+    virtual bool set_output(Format, bool, UINT, UINT, std::string &error, bool &unsupported)
+    {
+        error = "this API cannot change the output while running";
+        unsupported = true;
+        return false;
+    }
 
     // Fills the current back buffer with `img`, pixel for pixel, or with black when
     // `img` is null. `img` must be the same size as the back buffer.
@@ -115,16 +135,41 @@ inline uint32_t pack_rgb10a2(const uint8_t *p)
     return c(0) | c(1) << 10 | c(2) << 20 | 3u << 30;
 }
 
+// Converts a number that is 0 or between 2^-14 and 65504 to a 16-bit float, rounded.
+inline uint16_t to_half(float v)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    return bits == 0 ? uint16_t(0) : uint16_t((bits - (112u << 23) + (1u << 12)) >> 13);
+}
+
+// The reverse of to_half.
+inline float from_half(uint16_t h)
+{
+    const uint32_t bits = h == 0 ? 0 : (uint32_t(h) << 13) + (112u << 23);
+    float v;
+    std::memcpy(&v, &bits, 4);
+    return v;
+}
+
 // Converts a test picture to the bytes a back buffer of format `f` holds: 10-bit
-// packed pixels for rgb10a2, otherwise 8-bit pixels with red and blue swapped when
+// packed pixels for rgb10a2, floats for rgba16f (255 becomes kFloatWhite), otherwise 8-bit pixels with red and blue swapped when
 // `bgra` is set (for back buffers that store blue first). Rows are tightly packed.
 inline std::vector<uint8_t> encode(const Image &img, Format f, bool bgra)
 {
-    std::vector<uint8_t> out(img.rgba.size());
+    std::vector<uint8_t> out(img.rgba.size() / 4 * pixel_size(f));
     for (size_t i = 0; i < img.rgba.size(); i += 4)
     {
         const uint8_t *p = &img.rgba[i];
-        if (f == Format::rgb10a2)
+        if (f == Format::rgba16f)
+        {
+            uint16_t v[4];
+            for (int c = 0; c < 3; ++c)
+                v[c] = to_half(p[c] / 255.0f * kFloatWhite);
+            v[3] = to_half(1.0f);
+            std::memcpy(&out[i * 2], v, 8);
+        }
+        else if (f == Format::rgb10a2)
         {
             const uint32_t v = pack_rgb10a2(p);
             std::memcpy(&out[i], &v, 4);
@@ -152,9 +197,16 @@ inline void decode(const uint8_t *src, size_t pitch, UINT w, UINT h, Format f, b
     for (UINT y = 0; y < h; ++y)
         for (UINT x = 0; x < w; ++x)
         {
-            const uint8_t *s = src + y * pitch + size_t(x) * 4;
+            const uint8_t *s = src + y * pitch + size_t(x) * pixel_size(f);
             uint8_t *d = &out.rgba[(size_t(y) * w + x) * 4];
-            if (f == Format::rgb10a2)
+            if (f == Format::rgba16f)
+            {
+                uint16_t v[3];
+                std::memcpy(v, s, 6);
+                for (int c = 0; c < 3; ++c)
+                    d[c] = uint8_t(from_half(v[c]) / kFloatWhite * 255.0f + 0.5f);
+            }
+            else if (f == Format::rgb10a2)
             {
                 uint32_t v;
                 std::memcpy(&v, s, 4);

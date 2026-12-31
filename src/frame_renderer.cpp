@@ -12,6 +12,24 @@
 
 using namespace reshade::api;
 
+namespace
+{
+// Sets the parameters in `values` that differ from the chain's current ones. Returns false
+// and sets `error` if librashader does not accept one.
+bool set_params(ShaderChain &chain, const std::vector<std::pair<std::string, float>> &values, std::string &error)
+{
+    for (const auto &[name, value] : values)
+        for (const ShaderParam &p : chain.params())
+            if (p.name == name && p.value != value)
+            {
+                if (!chain.set_param(name, value, error))
+                    return false;
+                break;
+            }
+    return true;
+}
+} // namespace
+
 // A ring of kFramesInFlight private command lists librashader records into on Direct3D 12
 // and Vulkan (see frame_renderer.h), used in turn. One is reused only once the GPU has
 // finished what was recorded into it the last time, checked with a fence (a value the GPU
@@ -328,9 +346,14 @@ bool FrameRenderer::chain_device(device *dev, command_queue *queue, ChainDevice 
     return true;
 }
 
-bool FrameRenderer::supported_format(format f)
+bool FrameRenderer::supported_format(format f, hdr::Encoding encoding)
 {
-    switch (format_to_default_typed(f, 0))
+    f = format_to_default_typed(f, 0);
+    if (encoding == hdr::Encoding::hdr10)
+        return f == format::r10g10b10a2_unorm;
+    if (encoding == hdr::Encoding::scrgb)
+        return f == format::r16g16b16a16_float;
+    switch (f)
     {
     case format::r8g8b8a8_unorm:
     case format::b8g8r8a8_unorm:
@@ -374,19 +397,26 @@ void FrameRenderer::shutdown()
     queue_ = nullptr;
     capture_.destroy();
     capture_grid_ = PixelGrid();
+    capture_hdr_.destroy();
+    output_hdr_.destroy();
     if (device_ != nullptr)
     {
         destroy(snap_, snap_srv_, snap_unused_);
         destroy(native_, native_rtv_, native_srv_);
+        destroy(shaded_, shaded_rtv_, shaded_srv_);
         destroy(out_, out_rtv_, out_unused_);
     }
-    snap_w_ = snap_h_ = native_w_ = native_h_ = out_w_ = out_h_ = 0;
-    snap_format_ = out_format_ = format::unknown;
+    snap_w_ = snap_h_ = native_w_ = native_h_ = shaded_w_ = shaded_h_ = out_w_ = out_h_ = 0;
+    snap_format_ = native_format_ = out_format_ = format::unknown;
     device_ = nullptr;
 }
 
 void FrameRenderer::destroy(resource &res, resource_view &view1, resource_view &view2)
 {
+    // Frames the GPU has not finished may still use the texture, and Direct3D 12 does not
+    // keep it alive for them. Textures are only replaced when a size or format changes.
+    if (res.handle != 0)
+        wait_idle();
     for (resource_view *v : {&view1, &view2})
     {
         if (v->handle != 0)
@@ -475,18 +505,18 @@ bool FrameRenderer::ensure_snapshot(const resource_desc &frame, std::string &err
     return true;
 }
 
-bool FrameRenderer::ensure_native(uint32_t w, uint32_t h, std::string &error)
+bool FrameRenderer::ensure_native(uint32_t w, uint32_t h, format fmt, std::string &error)
 {
-    if (native_.handle != 0 && native_w_ == w && native_h_ == h)
+    if (native_.handle != 0 && native_w_ == w && native_h_ == h && native_format_ == fmt)
         return true;
     destroy(native_, native_rtv_, native_srv_);
-    const resource_desc desc(w, h, 1, 1, native_format(), 1, memory_heap::default_,
+    const resource_desc desc(w, h, 1, 1, fmt, 1, memory_heap::default_,
                              resource_usage::render_target | resource_usage::shader_resource);
     if (!device_->create_resource(desc, nullptr, resource_usage::shader_resource, &native_) ||
         !device_->create_resource_view(native_, resource_usage::render_target,
-                                       resource_view_desc(native_format()), &native_rtv_) ||
+                                       resource_view_desc(fmt), &native_rtv_) ||
         !device_->create_resource_view(native_, resource_usage::shader_resource,
-                                       resource_view_desc(native_format()), &native_srv_))
+                                       resource_view_desc(fmt), &native_srv_))
     {
         destroy(native_, native_rtv_, native_srv_);
         error = "could not create the native image texture";
@@ -494,6 +524,30 @@ bool FrameRenderer::ensure_native(uint32_t w, uint32_t h, std::string &error)
     }
     native_w_ = w;
     native_h_ = h;
+    native_format_ = fmt;
+    return true;
+}
+
+bool FrameRenderer::ensure_shaded(uint32_t w, uint32_t h, std::string &error)
+{
+    if (shaded_.handle != 0 && shaded_w_ == w && shaded_h_ == h)
+        return true;
+    destroy(shaded_, shaded_rtv_, shaded_srv_);
+    const format fmt = format::r16g16b16a16_float;
+    const resource_desc desc(w, h, 1, 1, fmt, 1, memory_heap::default_,
+                             resource_usage::render_target | resource_usage::shader_resource);
+    if (!device_->create_resource(desc, nullptr, resource_usage::shader_resource, &shaded_) ||
+        !device_->create_resource_view(shaded_, resource_usage::render_target, resource_view_desc(fmt),
+                                       &shaded_rtv_) ||
+        !device_->create_resource_view(shaded_, resource_usage::shader_resource, resource_view_desc(fmt),
+                                       &shaded_srv_))
+    {
+        destroy(shaded_, shaded_rtv_, shaded_srv_);
+        error = "could not create the HDR texture for the shader's result";
+        return false;
+    }
+    shaded_w_ = w;
+    shaded_h_ = h;
     return true;
 }
 
@@ -520,13 +574,13 @@ bool FrameRenderer::ensure_output(uint32_t w, uint32_t h, format frame_format, s
     return true;
 }
 
-bool FrameRenderer::snapshot(command_list *cmd, resource frame, std::string &error)
+bool FrameRenderer::snapshot(command_list *cmd, resource frame, std::string &error, hdr::Encoding encoding)
 {
     const resource_desc fd = device_->get_resource_desc(frame);
-    if (!supported_format(fd.texture.format))
+    if (!supported_format(fd.texture.format, encoding))
     {
         error = "unsupported back buffer format " + std::to_string(int(fd.texture.format)) +
-                " (HDR is not supported yet)";
+                (encoding == hdr::Encoding::none ? "" : " for this HDR output");
         return false;
     }
     if (fd.texture.samples > 1)
@@ -627,7 +681,7 @@ void FrameRenderer::transition(resource res, resource_usage before, resource_usa
 }
 
 bool FrameRenderer::render(command_list *cmd, command_queue *queue, const PixelGrid &grid, ShaderChain &chain,
-                           resource dst, uint64_t frame_count, std::string &error)
+                           resource dst, uint64_t frame_count, std::string &error, const hdr::Plan *plan)
 {
     // Return an error without a snapshot or a valid grid, or with a grid whose rectangle
     // reaches outside the snapshot.
@@ -645,37 +699,58 @@ bool FrameRenderer::render(command_list *cmd, command_queue *queue, const PixelG
     const uint32_t nw = uint32_t(grid.native_w), nh = uint32_t(grid.native_h);
     const uint32_t rw = uint32_t(grid.rect_w), rh = uint32_t(grid.rect_h);
     const format dst_format = device_->get_resource_desc(dst).texture.format;
-    if (!ensure_native(nw, nh, error) || !ensure_output(rw, rh, dst_format, error) || !set_capture_grid(grid, error))
+    const format picture_format = plan != nullptr ? format::r16g16b16a16_float : native_format();
+    // HDR only: the user's preset draws into shaded_, and output_hdr_ turns that into out_.
+    const bool output_pass = plan != nullptr && plan->output_pass;
+    if (!ensure_native(nw, nh, picture_format, error) || !ensure_output(rw, rh, dst_format, error) ||
+        (output_pass && !ensure_shaded(rw, rh, error)) ||
+        !(plan != nullptr ? prepare_hdr(*plan, grid, error) : set_capture_grid(grid, error)))
         return false;
+    ChainColor color;
+    if (plan != nullptr)
+        color = {plan->color_space, plan->brightness_nits};
 
     // Steps 1 and 2 run librashader, recorded where it may change any state (see the class
-    // comment). Both textures are switched to render targets here, on ReShade's list; the
+    // comment). The textures are switched to render targets here, on ReShade's list; the
     // switches between and after the two steps are recorded next to them.
     cmd->barrier(native_, resource_usage::shader_resource, resource_usage::render_target);
     cmd->barrier(out_, resource_usage::copy_source, resource_usage::render_target);
+    if (output_pass)
+        cmd->barrier(shaded_, resource_usage::shader_resource, resource_usage::render_target);
     uint64_t commands = 0;
     if (!begin_librashader(cmd, queue, commands, error))
     {
         cmd->barrier(native_, resource_usage::render_target, resource_usage::shader_resource);
         cmd->barrier(out_, resource_usage::render_target, resource_usage::copy_source);
+        if (output_pass)
+            cmd->barrier(shaded_, resource_usage::render_target, resource_usage::shader_resource);
         return false;
     }
 
     // Step 1: rebuild the native picture: run the capture preset on the snapshot, into
     // native_ (native_w x native_h). Its one pass writes each native pixel from the frame
     // pixel at the centre of that pixel's block (capture.slang).
-    bool ok = capture_.frame(commands,
-                             chain_image(snap_, snap_srv_, format_to_default_typed(snap_format_, 0), snap_w_, snap_h_),
-                             chain_image(native_, native_rtv_, native_format(), nw, nh), 0, 0, int(nw), int(nh),
-                             frame_count, error);
+    ShaderChain &capture = plan != nullptr ? capture_hdr_ : capture_;
+    bool ok = capture.frame(commands,
+                            chain_image(snap_, snap_srv_, format_to_default_typed(snap_format_, 0), snap_w_, snap_h_),
+                            chain_image(native_, native_rtv_, picture_format, nw, nh), 0, 0, int(nw), int(nh),
+                            frame_count, error);
     transition(native_, resource_usage::render_target, resource_usage::shader_resource);
 
     // Step 2: run the user's preset on the native picture, into out_, which is exactly the
     // size of the rectangle (librashader clears its whole output, so drawing straight into
-    // the frame would erase what surrounds the game picture).
-    ok = ok && chain.frame(commands, chain_image(native_, native_srv_, native_format(), nw, nh),
-                           chain_image(out_, out_rtv_, format_to_default_typed(dst_format, 0), rw, rh), 0, 0, int(rw),
-                           int(rh), frame_count, error);
+    // the frame would erase what surrounds the game picture). With an HDR output pass, the
+    // user's preset draws into shaded_ instead, and output_hdr_ converts that into out_.
+    const ChainImage out = chain_image(out_, out_rtv_, format_to_default_typed(dst_format, 0), rw, rh);
+    ok = ok && chain.frame(commands, chain_image(native_, native_srv_, picture_format, nw, nh),
+                           output_pass ? chain_image(shaded_, shaded_rtv_, picture_format, rw, rh) : out, 0, 0,
+                           int(rw), int(rh), frame_count, error, color);
+    if (output_pass)
+    {
+        transition(shaded_, resource_usage::render_target, resource_usage::shader_resource);
+        ok = ok && output_hdr_.frame(commands, chain_image(shaded_, shaded_srv_, picture_format, rw, rh), out, 0, 0,
+                                     int(rw), int(rh), frame_count, error);
+    }
     transition(out_, resource_usage::render_target, resource_usage::copy_source);
     // Submit even after a failure: the list is open, and the transitions above must run
     // so the next frame starts from the states it is recorded for.
@@ -711,4 +786,49 @@ bool FrameRenderer::set_capture_grid(const PixelGrid &grid, std::string &error)
             return false;
     capture_grid_ = grid;
     return true;
+}
+
+bool FrameRenderer::prepare_hdr(const hdr::Plan &plan, const PixelGrid &grid, std::string &error)
+{
+    if (!capture_hdr_.ready())
+    {
+        const std::string preset = capture_hdr_preset_path(error);
+        if (preset.empty() || !capture_hdr_.create(chain_device_, preset, error))
+        {
+            error = "could not load the HDR capture shader: " + error;
+            return false;
+        }
+    }
+    if (plan.output_pass && !output_hdr_.ready())
+    {
+        const std::string preset = output_hdr_preset_path(error);
+        if (preset.empty() || !output_hdr_.create(chain_device_, preset, error))
+        {
+            error = "could not load the HDR output shader: " + error;
+            return false;
+        }
+    }
+    return set_params(capture_hdr_,
+                      {{"rra_rect_x", float(grid.rect_x)},
+                       {"rra_rect_y", float(grid.rect_y)},
+                       {"rra_rect_w", float(grid.rect_w)},
+                       {"rra_rect_h", float(grid.rect_h)},
+                       {"rra_native_w", float(grid.native_w)},
+                       {"rra_native_h", float(grid.native_h)},
+                       {"rra_input", float(plan.input)},
+                       {"rra_fit", float(plan.fit)},
+                       {"rra_peak", plan.peak},
+                       {"rra_white", plan.white},
+                       {"rra_gamma", plan.encode_gamma}},
+                      error) &&
+           (!plan.output_pass ||
+            set_params(output_hdr_,
+                       {{"rra_from_pq", plan.from_pq ? 1.0f : 0.0f},
+                        {"rra_to_scrgb", plan.to == hdr::Encoding::scrgb ? 1.0f : 0.0f},
+                        {"rra_unfit", float(plan.unfit)},
+                        {"rra_unfit_peak", plan.unfit_peak},
+                        {"rra_unfit_white", plan.unfit_white},
+                        {"rra_scale", plan.scale},
+                        {"rra_out_gamma", plan.decode_gamma}},
+                       error));
 }

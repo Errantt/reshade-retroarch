@@ -8,20 +8,28 @@
 // when, is given on the command line:
 //
 //   test_host --api d3d9|d3d10|d3d11|d3d12|opengl|vulkan   (default d3d11)
-//             --frames N [--size WxH] [--format rgba8|rgba8srgb|rgb10a2] [--hdr10 1] [--warp 1]
+//             --frames N [--size WxH] [--format rgba8|rgba8srgb|rgb10a2|rgba16f] [--hdr10 1] [--warp 1]
 //             [--adapter N]
 //             [--image F:path.png]... [--resize F:WxH]... [--selfshot F:path.png]...
+//             [--output F:sdr|hdr10|scrgb]... [--mark-hdr 1]
 //
 // --image F:path     from frame F, draw this picture (it must match the back buffer
 //                    size; other frames are black)
 // --resize F:WxH     at frame F, resize the back buffer (a game switching resolution)
+// --format rgba16f   Direct3D 11 and 12: 16-bit float shown as scRGB HDR; a picture's 255
+//                    becomes 12.5, which is 1000 nits
+// --output F:kind    Direct3D 11 and 12: at frame F, switch the running output to SDR
+//                    (rgba8), HDR10 (rgb10a2) or scRGB (rgba16f)
+// --mark-hdr 1       Direct3D 11 and 12, for testing without an HDR display: when Windows
+//                    refuses HDR output, only note it on the swap chain where ReShade and
+//                    its add-ons look it up, as HDR mods do
 // --selfshot F:path  at frame F, save the back buffer as drawn by the host itself,
 //                    before ReShade, to check that the host shows the picture unchanged
 // --warp 1           software rendering (Direct3D only)
 // --adapter N        Direct3D 11: render on GPU number N (DXGI's numbering, 0 = the default)
 //                    instead of the default one; the chosen GPU's name is printed
 //
-// Exit codes: 0 ok, 1 error, 3 the API cannot provide the requested format or HDR10.
+// Exit codes: 0 ok, 1 error, 3 the API cannot provide the requested format or HDR output.
 // To test ReShade, put ReShade (named as the API's DLL, e.g. d3d11.dll) and the
 // add-ons next to this executable. The graphics API DLLs are delay-loaded, so only the
 // one in use is loaded, as in a real game. The per-API drawing code is in the backend
@@ -86,6 +94,7 @@ int wmain(int argc, wchar_t **argv)
     // Frame number -> what happens at that frame.
     std::map<int, std::wstring> image_at, shot_at;
     std::map<int, std::pair<UINT, UINT>> resize_at;
+    std::map<int, std::wstring> output_at;
     // Options come in pairs: --name value.
     for (int a = 1; a + 1 < argc; a += 2)
     {
@@ -98,9 +107,14 @@ int wmain(int argc, wchar_t **argv)
         else if (opt == L"--size")
             swscanf_s(val.c_str(), L"%ux%u", &o.width, &o.height);
         else if (opt == L"--format")
-            o.format = val == L"rgb10a2" ? Format::rgb10a2 : val == L"rgba8srgb" ? Format::rgba8srgb : Format::rgba8;
+            o.format = val == L"rgb10a2"     ? Format::rgb10a2
+                       : val == L"rgba8srgb" ? Format::rgba8srgb
+                       : val == L"rgba16f"   ? Format::rgba16f
+                                             : Format::rgba8;
         else if (opt == L"--hdr10")
             o.hdr10 = val == L"1";
+        else if (opt == L"--mark-hdr")
+            o.mark_hdr = val == L"1";
         else if (opt == L"--warp")
             o.warp = val == L"1";
         else if (opt == L"--adapter")
@@ -109,6 +123,8 @@ int wmain(int argc, wchar_t **argv)
             image_at[_wtoi(val.c_str())] = val.substr(colon + 1);
         else if (opt == L"--selfshot" && colon != std::wstring::npos)
             shot_at[_wtoi(val.c_str())] = val.substr(colon + 1);
+        else if (opt == L"--output" && colon != std::wstring::npos)
+            output_at[_wtoi(val.c_str())] = val.substr(colon + 1);
         else if (opt == L"--resize" && colon != std::wstring::npos)
         {
             UINT w = 0, h = 0;
@@ -128,6 +144,11 @@ int wmain(int argc, wchar_t **argv)
     {
         fwprintf(stderr, L"unknown --api %s\n", api.c_str());
         return 1;
+    }
+    if (o.format == Format::rgba16f && api != L"d3d11" && api != L"d3d12")
+    {
+        fwprintf(stderr, L"%s: 16-bit float output is only written for Direct3D 11 and 12\n", api.c_str());
+        return 3;
     }
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -191,6 +212,18 @@ int wmain(int argc, wchar_t **argv)
                 return 1;
             }
             printf("frame %d: resized to %ux%u\n", i, bw, bh);
+        }
+        if (auto it = output_at.find(i); it != output_at.end())
+        {
+            const Format f = it->second == L"hdr10"   ? Format::rgb10a2
+                             : it->second == L"scrgb" ? Format::rgba16f
+                                                      : Format::rgba8;
+            if (!backend->set_output(f, f == Format::rgb10a2, bw, bh, err, unsupported))
+            {
+                fprintf(stderr, "frame %d: output change failed: %s\n", i, err.c_str());
+                return unsupported ? 3 : 1;
+            }
+            wprintf(L"frame %d: output is now %s\n", i, it->second.c_str());
         }
         if (auto it = image_at.find(i); it != image_at.end())
             current = load(it->second);

@@ -6,7 +6,8 @@
 //
 // What to do comes from the RRA_TEST_SCRIPT environment variable: a ';' separated list
 // of steps, each "<frame>:<action>=<argument>":
-//   <frame>:shot=<path.png>     save the frame (after all effects) as PNG
+//   <frame>:shot=<path.png>     save the frame (after all effects) as PNG; frames that can
+//                               hold HDR (10-bit, 16-bit float) also unchanged, see write_raw
 //   <frame>:preset=<path.ini>   switch ReShade preset
 //   <frame>:copy=<src>|<dst>    copy a file (simulates a user dropping one in)
 // Frame numbers count the frames ReShade has finished: "shot" at frame N captures the
@@ -17,6 +18,8 @@
 
 #include "png_io.h"
 
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -67,19 +70,49 @@ void parse(const std::string &script)
     }
 }
 
+// A frame read back from the GPU, in its own format.
+struct RawFrame
+{
+    std::vector<uint8_t> bytes; // rows packed one after the other, top row first
+    uint32_t width = 0, height = 0;
+    reshade::api::format format = reshade::api::format::unknown;
+};
+
+// Saves `f` to `path`: width, height and format (ReShade's number, the same as DXGI's) as
+// 32-bit integers, then the pixels as they are. tests/e2e.py reads it with read_raw().
+bool write_raw(const std::wstring &path, const RawFrame &f)
+{
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"wb") != 0)
+        return false;
+    const uint32_t header[3] = {f.width, f.height, uint32_t(f.format)};
+    const bool ok = fwrite(header, sizeof(header), 1, file) == 1 &&
+                    fwrite(f.bytes.data(), 1, f.bytes.size(), file) == f.bytes.size();
+    return fclose(file) == 0 && ok;
+}
+
+// The value of a 16-bit float, limited to 0..1, as 0..255.
+uint8_t half_to_byte(uint16_t h)
+{
+    const int exponent = (h >> 10) & 31, mantissa = h & 1023;
+    const float v = exponent == 0 ? std::ldexp(float(mantissa), -24) : std::ldexp(float(mantissa + 1024), exponent - 25);
+    return (h & 0x8000) != 0 ? 0 : v >= 1 ? 255 : uint8_t(v * 255.0f + 0.5f);
+}
+
 // Copies the back buffer (the texture the frame is drawn into, reached through the
 // render target view `rtv`) to the CPU as 8-bit RGBA: fills `out` with rows packed one
 // after the other, top row first, and sets `w` and `h`. Returns false if that is not
 // possible (for example a multisampled back buffer). Handles 8-bit RGBA/BGRA/RGBX/BGRX
 // (sRGB or not, values taken as stored) and 10-bit RGB/BGR, keeping the top 8 bits of
-// each 10-bit channel.
+// each 10-bit channel, and 16-bit float, where only 0..1 can be shown. `raw` gets the
+// frame unchanged.
 //
 // Works on every graphics API: it only uses ReShade's API, the same way ReShade's own
 // screenshot code does (copy into a CPU-readable "readback" texture, wait for the GPU,
 // read). It does not use ReShade's capture_screenshot, which returns 10-bit frames
 // still packed and fails for sRGB ones.
 bool read_frame(reshade::api::effect_runtime *runtime, reshade::api::resource_view rtv, std::vector<uint8_t> &out,
-                uint32_t &w, uint32_t &h)
+                uint32_t &w, uint32_t &h, RawFrame &raw)
 {
     using namespace reshade::api;
     device *const dev = runtime->get_device();
@@ -112,11 +145,14 @@ bool read_frame(reshade::api::effect_runtime *runtime, reshade::api::resource_vi
         w = desc.texture.width;
         h = desc.texture.height;
         out.resize(size_t(w) * h * 4);
+        const uint32_t pixel = fmt == format::r16g16b16a16_float ? 8 : 4;
+        raw = {std::vector<uint8_t>(size_t(w) * h * pixel), w, h, fmt};
         for (uint32_t y = 0; y < h; ++y)
         {
             const uint8_t *src = static_cast<const uint8_t *>(data.data) + size_t(y) * data.row_pitch;
             uint8_t *dst = out.data() + size_t(y) * w * 4;
-            for (uint32_t x = 0; x < w; ++x, src += 4, dst += 4)
+            memcpy(raw.bytes.data() + size_t(y) * w * pixel, src, size_t(w) * pixel);
+            for (uint32_t x = 0; x < w; ++x, src += pixel, dst += 4)
             {
                 uint32_t v;
                 memcpy(&v, src, 4);
@@ -138,6 +174,14 @@ bool read_frame(reshade::api::effect_runtime *runtime, reshade::api::resource_vi
                     dst[1] = src[1];
                     dst[2] = src[0];
                     break;
+                case format::r16g16b16a16_float:
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        uint16_t half;
+                        memcpy(&half, src + c * 2, 2);
+                        dst[c] = half_to_byte(half);
+                    }
+                    break;
                 default: // r8g8b8a8_unorm, r8g8b8x8_unorm
                     dst[0] = src[0];
                     dst[1] = src[1];
@@ -155,7 +199,8 @@ bool read_frame(reshade::api::effect_runtime *runtime, reshade::api::resource_vi
 
 // ReShade calls this every frame right after it has rendered its effects (the RetroArch
 // Shaders add-on works just before them), with `rtv` the back buffer's render target
-// view. Runs this frame's "shot" steps: saves the back buffer to the step's PNG path.
+// view. Runs this frame's "shot" steps: saves the back buffer to the step's PNG path,
+// and an HDR-capable one also to <path>.raw.
 void on_finish_effects(reshade::api::effect_runtime *runtime, reshade::api::command_list *,
                        reshade::api::resource_view rtv, reshade::api::resource_view)
 {
@@ -165,7 +210,11 @@ void on_finish_effects(reshade::api::effect_runtime *runtime, reshade::api::comm
             continue;
         uint32_t w = 0, h = 0;
         std::vector<uint8_t> pixels;
-        const bool ok = read_frame(runtime, rtv, pixels, w, h) && save_png(widen(s.arg).c_str(), pixels.data(), w, h, w * 4);
+        RawFrame raw;
+        bool ok = read_frame(runtime, rtv, pixels, w, h, raw) && save_png(widen(s.arg).c_str(), pixels.data(), w, h, w * 4);
+        if (ok && (raw.format == reshade::api::format::r16g16b16a16_float ||
+                   raw.format == reshade::api::format::r10g10b10a2_unorm))
+            ok = write_raw(widen(s.arg + ".raw"), raw);
         reshade::log::message(ok ? reshade::log::level::info : reshade::log::level::error,
                               ("test capture: frame " + std::to_string(g_frame) + " -> " + s.arg).c_str());
     }

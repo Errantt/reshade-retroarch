@@ -9,11 +9,14 @@
 
 #include "chain.h"
 #include "grid_detect.h"
+#include "hdr.h"
 
 #include <reshade_api_device.hpp>
 
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 // Turns a game frame into a shader-processed frame. Each frame the add-on calls:
 //  1. snapshot(): copy the frame into a texture owned by the renderer, because step 2
@@ -21,6 +24,11 @@
 //  2. render(): rebuild the native picture from the copy with the capture preset
 //     (capture.h), run the user's preset on it, and copy the result into the frame over
 //     the game picture's rectangle. Pixels outside that rectangle are never touched.
+//
+// On an HDR output, render() gets an hdr::Plan (hdr.h) and works in 16-bit float: the HDR
+// capture preset also converts the picture to what the user's preset expects, and when
+// that preset's result is not yet what the output holds, a third preset (output_hdr.slang)
+// converts it. Without a plan nothing differs from an add-on without HDR support.
 //
 // Resource states (the declared next use of a texture; required on D3D12 and Vulkan,
 // ignored elsewhere): between calls the snapshot and the native picture are in the
@@ -76,9 +84,11 @@ public:
 
     // Copies `frame` (the texture the game's picture is in, normally the back buffer; in
     // the render_target state) into the snapshot, recording the commands on `cmd`.
-    // Returns false and sets `error` when the frame's format is not supported (see
-    // supported_format()), the frame is multisampled, or the copy cannot be created.
-    bool snapshot(reshade::api::command_list *cmd, reshade::api::resource frame, std::string &error);
+    // Returns false and sets `error` when the frame's format is not supported for
+    // `encoding` (see supported_format()), the frame is multisampled, or the copy cannot be
+    // created.
+    bool snapshot(reshade::api::command_list *cmd, reshade::api::resource frame, std::string &error,
+                  hdr::Encoding encoding = hdr::Encoding::none);
     // The texture made by the last snapshot() (in the shader_resource state), or {0}.
     reshade::api::resource snapshot_resource() const { return snap_; }
 
@@ -90,14 +100,16 @@ public:
     // the commands on `cmd`, which must be `queue`'s immediate command list on Direct3D 12
     // and Vulkan (see the class comment). Returns false and sets `error` when there is no
     // snapshot, `grid` is invalid or reaches outside the snapshot, or a texture or a preset
-    // fails.
+    // fails. `plan` is null for SDR outputs, else the conversions for an HDR one; the caller
+    // sets plan->driven on `chain` itself. The first call with a plan compiles the HDR presets.
     bool render(reshade::api::command_list *cmd, reshade::api::command_queue *queue, const PixelGrid &grid,
-                ShaderChain &chain, reshade::api::resource dst, uint64_t frame_count, std::string &error);
+                ShaderChain &chain, reshade::api::resource dst, uint64_t frame_count, std::string &error,
+                const hdr::Plan *plan = nullptr);
 
-    // True for the frame formats the capture can read: 8 bits per channel RGBA, BGRA or
-    // BGRX (plain, sRGB or typeless) and 10-bit RGB with 2-bit alpha. False for everything
-    // else, notably the 16-bit float formats used for HDR.
-    static bool supported_format(reshade::api::format f);
+    // True for the frame formats the capture can read. SDR (Encoding::none): 8 bits per
+    // channel RGBA, BGRA or BGRX (plain, sRGB or typeless) and 10-bit RGB with 2-bit alpha.
+    // HDR10: only 10-bit RGB with 2-bit alpha. scRGB: only 16-bit float RGBA.
+    static bool supported_format(reshade::api::format f, hdr::Encoding encoding = hdr::Encoding::none);
 
 private:
     // The image description librashader needs for `resource` with view `view` of the given
@@ -108,15 +120,19 @@ private:
     // needed size and format, recreating them (and their views) when either changed.
     // Return false and set `error` if one cannot be created.
     bool ensure_snapshot(const reshade::api::resource_desc &frame, std::string &error);
-    bool ensure_native(uint32_t w, uint32_t h, std::string &error);
+    bool ensure_native(uint32_t w, uint32_t h, reshade::api::format format, std::string &error);
+    bool ensure_shaded(uint32_t w, uint32_t h, std::string &error);
     bool ensure_output(uint32_t w, uint32_t h, reshade::api::format frame_format, std::string &error);
     // Passes the grid's rectangle and native size to the capture preset as its parameters,
     // when they differ from the last ones passed. Returns false and sets `error` on failure.
     bool set_capture_grid(const PixelGrid &grid, std::string &error);
+    // Compiles the two HDR presets if they are not yet, and passes them their part of `plan`
+    // and `grid`. Returns false and sets `error` on failure.
+    bool prepare_hdr(const hdr::Plan &plan, const PixelGrid &grid, std::string &error);
     // Format for the renderer's copies of a frame of format `frame_format`: its typeless
     // family where the API has typeless formats, the frame's own format on Direct3D 9.
     reshade::api::format copy_format(reshade::api::format frame_format) const;
-    // Format of the native picture: 8-bit RGBA, or BGRA on Direct3D 9, where RGBA textures
+    // Format of the native picture on SDR outputs: 8-bit RGBA, or BGRA on Direct3D 9, where RGBA textures
     // usually cannot be drawn into.
     reshade::api::format native_format() const;
     // Destroy one texture and its views (any of which may be {0}) and set them to {0}.
@@ -159,6 +175,8 @@ private:
     // The capture preset compiled for the device, and the grid last passed to it.
     ShaderChain capture_;
     PixelGrid capture_grid_;
+    // The presets of capture_hdr.slang and output_hdr.slang, empty until the first HDR frame.
+    ShaderChain capture_hdr_, output_hdr_;
 
     // The snapshot: a copy of the frame, created typeless (see ensure_snapshot) and read by
     // the capture preset through snap_srv_ as plain (non-sRGB) values.
@@ -167,13 +185,21 @@ private:
     uint32_t snap_w_ = 0, snap_h_ = 0;
     reshade::api::format snap_format_ = reshade::api::format::unknown; // the frame's format
 
-    // The native picture (8-bit RGBA): drawn by the capture preset through native_rtv_,
+    // The native picture (8-bit RGBA, or 16-bit float on HDR outputs): drawn by the capture preset through native_rtv_,
     // read by the user's preset through native_srv_.
     reshade::api::resource native_ = {};
     reshade::api::resource_view native_rtv_ = {}, native_srv_ = {};
     uint32_t native_w_ = 0, native_h_ = 0;
+    reshade::api::format native_format_ = reshade::api::format::unknown;
 
-    // The user's preset's output, the size of the grid's rectangle and in the frame's
+    // HDR outputs only, when the plan has an output pass: the user's preset's result (16-bit
+    // float, the size of the grid's rectangle), which output_hdr_ reads. Kept in the
+    // shader_resource state.
+    reshade::api::resource shaded_ = {};
+    reshade::api::resource_view shaded_rtv_ = {}, shaded_srv_ = {};
+    uint32_t shaded_w_ = 0, shaded_h_ = 0;
+
+    // The last preset's output, the size of the grid's rectangle and in the frame's
     // format family, so it can be copied into the frame.
     reshade::api::resource out_ = {};
     reshade::api::resource_view out_rtv_ = {}, out_unused_ = {};

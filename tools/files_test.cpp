@@ -12,6 +12,8 @@
 //
 //   files_test          prints pass or FAIL per check; exit code 0 if all passed, else 1
 
+#include "capture.h"
+#include "capture_slang.h"
 #include "companion.h"
 #include "discovery.h"
 #include "utf8.h"
@@ -73,6 +75,25 @@ int main()
     const fs::path geom = shaders / L"crt" / L"crt-geom.slangp";
     write(royale, "shaders = 0\n");
     write(geom, "shaders = 0\n");
+
+    // The built-in HDR shaders are written to disk complete, next to their presets.
+    {
+        const auto text = [](const fs::path &p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        std::string error;
+        const fs::path capture = path_from_utf8(capture_hdr_preset_path(error));
+        const fs::path output = path_from_utf8(output_hdr_preset_path(error));
+        check(error.empty() && text(capture) == kCaptureHdrSlangp &&
+                  text(capture.parent_path() / L"capture_hdr.slang") == kCaptureHdrSlang,
+              "HDR capture shader written");
+        check(error.empty() && text(output) == kOutputHdrSlangp &&
+                  text(output.parent_path() / L"output_hdr.slang") == kOutputHdrSlang,
+              "HDR output shader written");
+        check(capture_hdr_preset_path(error) == utf8_from_path(capture), "HDR capture shader: same path again");
+    }
+
     fs::path target;
 
     // read_reference(companion, target) reads the preset path on a companion's #reference

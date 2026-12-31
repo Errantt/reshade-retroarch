@@ -37,9 +37,11 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 // Converts a UTF-8 string (a file name read from the manifest) to UTF-16, the form
 // Windows file functions take.
@@ -132,6 +134,33 @@ int wmain(int argc, wchar_t **argv)
         {
             const bool ok = part_of(c.piece, c.whole) == c.expected;
             printf("%s  %s\n", ok ? "pass" : "FAIL", c.what);
+            (ok ? pass : fail)++;
+        }
+        // A 424x240 picture on a 1920x1080 frame, with 4 bytes per pixel (SDR, HDR10) and
+        // with 8 (scRGB, 16-bit float).
+        for (const int bpp : {4, 8})
+        {
+            std::vector<uint8_t> pixels(size_t(1920) * 1080 * size_t(bpp));
+            for (int y = 0; y < 1080; ++y)
+                for (int x = 0; x < 1920; ++x)
+                {
+                    const uint32_t cell = uint32_t(x * 424 / 1920) * 7919u + uint32_t(y * 240 / 1080) * 104729u;
+                    for (int c = 0; c < bpp / 2; ++c)
+                    {
+                        // 0x3C00 is 1.0 as a 16-bit float; the low bits vary per cell.
+                        const uint16_t v = uint16_t(0x3C00 + ((cell * uint32_t(c + 3)) >> 4) % 1000);
+                        memcpy(&pixels[(size_t(y) * 1920 + size_t(x)) * size_t(bpp) + size_t(c) * 2], &v, 2);
+                    }
+                }
+            FrameView f;
+            f.data = pixels.data();
+            f.width = 1920;
+            f.height = 1080;
+            f.pitch = size_t(1920) * size_t(bpp);
+            f.bytes_per_pixel = bpp;
+            const PixelGrid g = detect_grid(f);
+            const bool ok = g.valid && g.native_w == 424 && g.native_h == 240 && g.rect_w == 1920 && g.rect_h == 1080;
+            printf("%s  424x240 at 1080p, %d bytes per pixel\n", ok ? "pass" : "FAIL", bpp);
             (ok ? pass : fail)++;
         }
         printf("\n%d passed, %d failed\n", pass, fail);

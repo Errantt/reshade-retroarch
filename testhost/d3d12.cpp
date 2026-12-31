@@ -2,6 +2,7 @@
 // device; pictures are uploaded once into CPU-visible buffers and copied into the back
 // buffer with CopyTextureRegion.
 #include "backend.h"
+#include "dxgi_output.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -26,7 +27,9 @@ constexpr UINT kBuffers = 2; // back buffers in the swap chain
 // The DXGI format used for back buffers of format `f` (Direct3D 12 has no sRGB swap chains).
 DXGI_FORMAT dxgi_format(Format f)
 {
-    return f == Format::rgb10a2 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    return f == Format::rgba16f   ? DXGI_FORMAT_R16G16B16A16_FLOAT
+           : f == Format::rgb10a2 ? DXGI_FORMAT_R10G10B10A2_UNORM
+                                  : DXGI_FORMAT_R8G8B8A8_UNORM;
 }
 
 // Every operation records one command list, submits it and waits until the GPU has
@@ -108,12 +111,9 @@ public:
             return false;
         }
         release(swap1);
-        if (o.hdr10 && FAILED(swap_->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
-        {
-            error = "HDR10 colour space not available";
-            unsupported = true;
+        if ((o.hdr10 || o.format == Format::rgba16f) &&
+            !declare_output(swap_, o.format, o.hdr10, o.mark_hdr, error, unsupported))
             return false;
-        }
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         hd.NumDescriptors = kBuffers;
@@ -135,6 +135,22 @@ public:
             return false;
         }
         return true;
+    }
+
+    bool set_output(Format f, bool hdr10, UINT w, UINT h, std::string &error, bool &unsupported) override
+    {
+        wait();
+        for (auto &[img, buf] : uploads_) // they have the old format
+            buf->Release();
+        uploads_.clear();
+        release_buffers();
+        if (FAILED(swap_->ResizeBuffers(0, w, h, dxgi_format(f), 0)) || !get_buffers())
+        {
+            error = "ResizeBuffers failed";
+            return false;
+        }
+        o_.format = f;
+        return declare_output(swap_, f, hdr10, o_.mark_hdr, error, unsupported);
     }
 
     bool draw(const Image *img, std::string &error) override
@@ -228,7 +244,7 @@ private:
         fp.Footprint.Width = w;
         fp.Footprint.Height = h;
         fp.Footprint.Depth = 1;
-        fp.Footprint.RowPitch = (w * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+        fp.Footprint.RowPitch = (w * pixel_size(o_.format) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
         return fp;
     }
 
@@ -268,9 +284,9 @@ private:
             return nullptr;
         }
         const std::vector<uint8_t> bytes = encode(img, o_.format, false);
+        const size_t row = size_t(img.w) * pixel_size(o_.format);
         for (UINT y = 0; y < img.h; ++y)
-            std::memcpy(static_cast<uint8_t *>(data) + size_t(y) * fp.Footprint.RowPitch, &bytes[size_t(y) * img.w * 4],
-                        img.w * 4);
+            std::memcpy(static_cast<uint8_t *>(data) + size_t(y) * fp.Footprint.RowPitch, &bytes[y * row], row);
         up->Unmap(0, nullptr);
         return uploads_[&img] = up;
     }

@@ -1,0 +1,6 @@
+# One-pass preset around capture_hdr.slang (see there): capture.slangp for HDR output.
+shaders = 1
+shader0 = "capture_hdr.slang"
+filter_linear0 = false
+scale_type0 = viewport
+scale0 = 1.0

@@ -88,6 +88,14 @@ std::vector<std::pair<std::string, float>> param_overrides(const std::vector<Sha
     return out;
 }
 
+std::vector<ShaderParam> with_values(std::vector<ShaderParam> params, const std::map<std::string, float> &values)
+{
+    for (ShaderParam &p : params)
+        if (const auto it = values.find(p.name); it != values.end())
+            p.value = it->second;
+    return params;
+}
+
 bool ShaderChain::supports(GraphicsApi api)
 {
     return api == GraphicsApi::d3d9 || api == GraphicsApi::d3d11 || api == GraphicsApi::d3d12 ||
@@ -119,10 +127,9 @@ static const void *gl_function(const char *name)
 // Fills the per-frame values librashader passes to the shaders, the same for every API:
 // playing forwards (frame_direction 1; -1 would mean rewinding), one shader run per
 // displayed frame (subframe 1 of 1), a source frame rate of 60 per second (assumed; the
-// real rate is not available here), and HDR brightness at its documented default (only
-// HDR presets read it).
+// real rate is not available here), and `color`, which only HDR presets read.
 template <typename Options>
-static Options frame_options()
+static Options frame_options(const ChainColor &color)
 {
     Options opt = {};
     opt.version = LIBRASHADER_CURRENT_VERSION;
@@ -130,7 +137,8 @@ static Options frame_options()
     opt.total_subframes = 1;
     opt.current_subframe = 1;
     opt.frames_per_second = 60.0f;
-    opt.brightness_nits = 200.0f;
+    opt.color_space = LIBRA_COLOR_SPACE(color.color_space);
+    opt.brightness_nits = color.brightness_nits;
     return opt;
 }
 
@@ -343,7 +351,7 @@ void ShaderChain::destroy()
 // Runs the compiled preset once from `input` into the area (x, y, w, h) of `output`.
 // Returns false and sets `error` if nothing is loaded or librashader fails.
 bool ShaderChain::frame(uint64_t commands, const ChainImage &input, const ChainImage &output, int x, int y, int w,
-                        int h, uint64_t frame_count, std::string &error)
+                        int h, uint64_t frame_count, std::string &error, const ChainColor &color)
 {
     if (chain_ == nullptr)
     {
@@ -358,7 +366,7 @@ bool ShaderChain::frame(uint64_t commands, const ChainImage &input, const ChainI
     {
     case GraphicsApi::d3d11:
     {
-        const frame_d3d11_opt_t opt = frame_options<frame_d3d11_opt_t>();
+        const frame_d3d11_opt_t opt = frame_options<frame_d3d11_opt_t>(color);
         // No transform matrix is passed (nullptr), so librashader uses its default one.
         libra_d3d11_filter_chain_t chain = static_cast<libra_d3d11_filter_chain_t>(chain_);
         err = libra::api().d3d11_filter_chain_frame(
@@ -369,7 +377,7 @@ bool ShaderChain::frame(uint64_t commands, const ChainImage &input, const ChainI
     }
     case GraphicsApi::d3d12:
     {
-        const frame_d3d12_opt_t opt = frame_options<frame_d3d12_opt_t>();
+        const frame_d3d12_opt_t opt = frame_options<frame_d3d12_opt_t>(color);
         // Both images are passed with the add-on's own descriptors (views), so librashader
         // does not create views of the resources itself (it cannot for the typeless
         // snapshot).
@@ -389,7 +397,7 @@ bool ShaderChain::frame(uint64_t commands, const ChainImage &input, const ChainI
     }
     case GraphicsApi::opengl:
     {
-        const frame_gl_opt_t opt = frame_options<frame_gl_opt_t>();
+        const frame_gl_opt_t opt = frame_options<frame_gl_opt_t>(color);
         const libra_image_gl_t in = {uint32_t(input.resource), input.format, input.width, input.height};
         const libra_image_gl_t out = {uint32_t(output.resource), output.format, output.width, output.height};
         libra_gl_filter_chain_t chain = static_cast<libra_gl_filter_chain_t>(chain_);
@@ -398,7 +406,7 @@ bool ShaderChain::frame(uint64_t commands, const ChainImage &input, const ChainI
     }
     case GraphicsApi::vulkan:
     {
-        const frame_vk_opt_t opt = frame_options<frame_vk_opt_t>();
+        const frame_vk_opt_t opt = frame_options<frame_vk_opt_t>(color);
         const libra_image_vk_t in = {reinterpret_cast<VkImage>(input.resource), VkFormat(input.format), input.width,
                                      input.height};
         const libra_image_vk_t out = {reinterpret_cast<VkImage>(output.resource), VkFormat(output.format),
@@ -410,7 +418,7 @@ bool ShaderChain::frame(uint64_t commands, const ChainImage &input, const ChainI
     }
     case GraphicsApi::d3d9:
     {
-        const frame_d3d9_opt_t opt = frame_options<frame_d3d9_opt_t>();
+        const frame_d3d9_opt_t opt = frame_options<frame_d3d9_opt_t>(color);
         libra_d3d9_filter_chain_t chain = static_cast<libra_d3d9_filter_chain_t>(chain_);
         err = libra::api().d3d9_filter_chain_frame(&chain, size_t(frame_count),
                                                    reinterpret_cast<IDirect3DTexture9 *>(input.resource),

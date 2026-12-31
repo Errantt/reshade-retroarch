@@ -1,0 +1,6 @@
+# One-pass preset around output_hdr.slang (see there): the last step on HDR output.
+shaders = 1
+shader0 = "output_hdr.slang"
+filter_linear0 = false
+scale_type0 = viewport
+scale0 = 1.0

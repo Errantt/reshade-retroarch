@@ -16,10 +16,12 @@
 #include "discovery.h"
 #include "librashader_api.h"
 #include "frame_renderer.h"
+#include "hdr.h"
 #include "utf8.h"
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -56,6 +58,7 @@ struct Settings
     int mode = native_auto;             // a NativeMode value
     int manual_w = 320, manual_h = 240; // original resolution used in "Fixed" mode
     std::vector<fs::path> extra_paths;  // extra folders to search for presets (ShaderPaths=)
+    hdr::Settings hdr;                  // used only while the game's output is HDR
 };
 
 // Everything the add-on keeps for one ReShade effect runtime. An effect runtime is ReShade's
@@ -84,6 +87,15 @@ struct RuntimeData
     fs::path chain_source;
     fs::file_time_type chain_mtime{};
     std::string chain_error; // why the last compile failed; empty if it worked
+    // What `chain` writes, for HDR outputs: see inspect_preset() and family_of() in hdr.h.
+    hdr::ShaderInfo shader_info;
+    hdr::Family family = hdr::Family::none;
+    hdr::ShaderType shader_type = hdr::ShaderType::sdr; // as treated in the last HDR frame
+    // The game's output as of the last frame (none for SDR).
+    hdr::Encoding encoding = hdr::Encoding::none;
+    // The parameters of `chain` the add-on sets itself while the output is HDR (hdr::Plan's
+    // `driven`), with the user's own values: those are restored when HDR ends, and saved.
+    std::map<std::string, float> user_values;
 
     GridDetector detector; // finds the pixel grid in copies of the frame, in the background
     // on_begin_effects took a snapshot (a copy of the frame) that on_reshade_present has not
@@ -140,7 +152,7 @@ std::mutex g_mutex;
 // The add-on's data for each ReShade effect runtime.
 std::unordered_map<effect_runtime *, std::unique_ptr<RuntimeData>> g_runtimes;
 // Every live swap chain, by native handle. The effect runtime does not report its colour
-// space, so hdr_output() looks up the runtime's swap chain here to read it.
+// space, so output_encoding() looks up the runtime's swap chain here to read it.
 std::unordered_map<uint64_t, swapchain *> g_swapchains;
 
 // Preset search state, used only by the overlay (and by AddonUninit): the running search
@@ -176,6 +188,16 @@ std::string trim(const std::string &s)
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
+// Reads the setting `key` from the global ReShade.ini into `value`, if it is there and
+// within low..high; otherwise leaves `value` at its default.
+template <typename T>
+void read_setting(const char *key, T &value, T low, T high)
+{
+    T v = value;
+    if (reshade::get_config_value(nullptr, kSection, key, v) && v >= low && v <= high)
+        value = v;
+}
+
 // Reads the settings from the global ReShade.ini into g_settings. Only the first call does
 // anything. Out-of-range values are corrected: an unknown mode becomes automatic detection,
 // and the "Fixed" size is clamped to 16..7680 x 16..4320.
@@ -194,6 +216,20 @@ void load_settings()
         g_settings.mode = native_auto;
     g_settings.manual_w = std::clamp(g_settings.manual_w, 16, 7680);
     g_settings.manual_h = std::clamp(g_settings.manual_h, 16, 4320);
+
+    // HDR. Brightness is in nits; an output white of 0 follows the game's paper white.
+    hdr::Settings &h = g_settings.hdr;
+    int picture = int(h.picture), curve = h.sdr_curve ? 1 : 0;
+    read_setting("HdrPicture", picture, 0, 2);
+    read_setting("HdrPeak", h.peak, 80.0f, 10000.0f);
+    read_setting("HdrPaperWhite", h.white, 80.0f, 10000.0f);
+    if (float v = 0; reshade::get_config_value(nullptr, kSection, "HdrOutputWhite", v) && v >= 80 && v <= 10000)
+        h.output_white = v;
+    read_setting("HdrSdrCurve", curve, 0, 1);
+    read_setting("HdrSdrGamma", h.gamma, 1.0f, 5.0f);
+    read_setting("HdrShaderOutput", h.shader_output, 0, 2);
+    h.picture = hdr::Picture(picture);
+    h.sdr_curve = curve != 0;
 
     // ShaderPaths: extra folders to search for presets. The first call gets the value's
     // size. ReShade splits values on ',' and returns the parts separated by '\0', so '\0',
@@ -221,13 +257,21 @@ void load_settings()
     }
 }
 
-// Writes the resolution mode and the "Fixed" width and height from g_settings to the global
-// ReShade.ini. ShaderPaths is never written: only the user edits it.
+// Writes the resolution mode, the "Fixed" width and height and the HDR settings from
+// g_settings to the global ReShade.ini. ShaderPaths is never written: only the user edits it.
 void save_settings()
 {
     reshade::set_config_value(nullptr, kSection, "NativeMode", g_settings.mode);
     reshade::set_config_value(nullptr, kSection, "NativeWidth", g_settings.manual_w);
     reshade::set_config_value(nullptr, kSection, "NativeHeight", g_settings.manual_h);
+    const hdr::Settings &h = g_settings.hdr;
+    reshade::set_config_value(nullptr, kSection, "HdrPicture", int(h.picture));
+    reshade::set_config_value(nullptr, kSection, "HdrPeak", h.peak);
+    reshade::set_config_value(nullptr, kSection, "HdrPaperWhite", h.white);
+    reshade::set_config_value(nullptr, kSection, "HdrOutputWhite", h.output_white);
+    reshade::set_config_value(nullptr, kSection, "HdrSdrCurve", h.sdr_curve ? 1 : 0);
+    reshade::set_config_value(nullptr, kSection, "HdrSdrGamma", h.gamma);
+    reshade::set_config_value(nullptr, kSection, "HdrShaderOutput", h.shader_output);
 }
 
 // Starts a background search for shader presets (see Scan), unless one is already running.
@@ -431,7 +475,7 @@ void on_reloaded_effects(effect_runtime *runtime)
 }
 
 // ReShade event: a swap chain was created or resized. Records it in g_swapchains under its
-// native handle, so hdr_output() can find it and read its colour space.
+// native handle, so output_encoding() can find it and read its colour space.
 void on_init_swapchain(swapchain *sc, bool)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -454,16 +498,60 @@ void on_destroy_swapchain(swapchain *sc, bool resize)
         it = it->second->native == native ? g_runtimes.erase(it) : std::next(it);
 }
 
-// Returns true if the swap chain of `runtime` outputs HDR (colour space scRGB, HDR10 PQ or
-// HDR10 HLG), false if it outputs SDR or its swap chain is not recorded. The caller must hold
-// g_mutex.
-bool hdr_output(effect_runtime *runtime)
+// Returns how the swap chain of `runtime` outputs HDR, as the game (or an HDR mod) declared
+// it, or none if it outputs SDR or its swap chain is not recorded. The add-on only follows
+// this: it never turns HDR on. Sets `unsupported` if the output is an HDR kind the add-on
+// cannot draw to: HLG, or any on graphics APIs other than Direct3D 11 and 12. The caller
+// must hold g_mutex.
+hdr::Encoding output_encoding(effect_runtime *runtime, bool &unsupported)
 {
+    unsupported = false;
     const auto it = g_swapchains.find(runtime->get_native());
     if (it == g_swapchains.end())
-        return false;
+        return hdr::Encoding::none;
     const color_space cs = it->second->get_color_space();
-    return cs == color_space::scrgb || cs == color_space::hdr10_pq || cs == color_space::hdr10_hlg;
+    if (cs != color_space::scrgb && cs != color_space::hdr10_pq && cs != color_space::hdr10_hlg)
+        return hdr::Encoding::none;
+    const device_api api = runtime->get_device()->get_api();
+    unsupported = cs == color_space::hdr10_hlg || (api != device_api::d3d11 && api != device_api::d3d12);
+    if (unsupported)
+        return hdr::Encoding::none;
+    return cs == color_space::scrgb ? hdr::Encoding::scrgb : hdr::Encoding::hdr10;
+}
+
+// The parameter `name` of rd's running shader, or nullptr if it has none.
+const ShaderParam *find_param(const RuntimeData &rd, const std::string &name)
+{
+    for (const ShaderParam &p : rd.chain.params())
+        if (p.name == name)
+            return &p;
+    return nullptr;
+}
+
+// Makes the parameters in `driven` (name, value) the ones the add-on sets in rd's running
+// shader: gives them these values, keeping the user's own in rd.user_values, and gives the
+// user's value back to those no longer in `driven`. Empty when the output is SDR.
+// Returns false and sets `error` if librashader does not accept a value.
+bool drive_params(RuntimeData &rd, const std::vector<std::pair<std::string, float>> &driven, std::string &error)
+{
+    for (auto it = rd.user_values.begin(); it != rd.user_values.end();)
+    {
+        const bool kept =
+            std::any_of(driven.begin(), driven.end(), [&](const auto &d) { return d.first == it->first; });
+        if (!kept && !rd.chain.set_param(it->first, it->second, error))
+            return false;
+        it = kept ? std::next(it) : rd.user_values.erase(it);
+    }
+    for (const auto &[name, value] : driven)
+    {
+        const ShaderParam *p = find_param(rd, name);
+        if (p == nullptr)
+            continue;
+        rd.user_values.emplace(name, p->value); // does nothing if already there
+        if (p->value != value && !rd.chain.set_param(name, value, error))
+            return false;
+    }
+    return true;
 }
 
 // ReShade event: a graphics device is being destroyed. Removes the data of every effect
@@ -548,6 +636,7 @@ bool prepare(RuntimeData &rd, device *dev, command_queue *queue)
         rd.chain_source = rd.companion;
         rd.chain_mtime = rd.companion_mtime;
         rd.chain_error.clear();
+        rd.user_values.clear(); // the new chain starts with the values in the file
         const std::string name = utf8_from_path(rd.companion);
         // The chain being replaced may still be in use by frames the GPU has not finished.
         if (rd.chain.ready())
@@ -557,6 +646,11 @@ bool prepare(RuntimeData &rd, device *dev, command_queue *queue)
         {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             log_info("Loaded " + name + " (" + std::to_string(int(ms)) + " ms)");
+            rd.shader_info = hdr::inspect_preset(rd.companion);
+            std::vector<std::string> names;
+            for (const ShaderParam &p : rd.chain.params())
+                names.push_back(p.name);
+            rd.family = hdr::family_of(names);
         }
         else
         {
@@ -578,9 +672,9 @@ bool prepare(RuntimeData &rd, device *dev, command_queue *queue)
 // drawn and is about to show; the shader's result is written back into it, and ReShade's own
 // effects then run on top. `cmd_list` is the command list to record the work on.
 // The frame is left untouched when the ReShade preset has no companion .slangp, the game's
-// graphics API is not supported, the output is HDR, the shader cannot be loaded, or (in
-// automatic mode) no pixel grid has been found yet. Sets rd's status or error to describe
-// what happened.
+// graphics API is not supported, the output is an HDR kind the add-on cannot draw to, the
+// shader cannot be loaded, or (in automatic mode) no pixel grid has been found yet. Sets
+// rd's status or error to describe what happened.
 void on_begin_effects(effect_runtime *runtime, command_list *cmd_list, resource_view rtv, resource_view)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -603,7 +697,9 @@ void on_begin_effects(effect_runtime *runtime, command_list *cmd_list, resource_
     }
 
     device *dev = runtime->get_device();
-    if (hdr_output(runtime))
+    bool unsupported_hdr = false;
+    rd->encoding = output_encoding(runtime, unsupported_hdr);
+    if (unsupported_hdr)
     {
         set_error(*rd, "HDR output is not supported yet. Turn HDR off in the game to use RetroArch shaders.");
         return;
@@ -615,6 +711,24 @@ void on_begin_effects(effect_runtime *runtime, command_list *cmd_list, resource_
     if (!ready)
         return;
 
+    // On an HDR output, choose the conversions around the shader (hdr.h).
+    std::string err;
+    hdr::Plan plan;
+    if (rd->encoding != hdr::Encoding::none)
+    {
+        const ShaderParam *hdr_switch = find_param(*rd, "hcrt_hdr");
+        rd->shader_type = hdr::shader_type(rd->shader_info, hdr_switch != nullptr && hdr_switch->value < 0.5f,
+                                           g_settings.hdr.shader_output);
+        const ShaderParam *gamma_in = find_param(*rd, "hcrt_gamma_in");
+        plan = hdr::make_hdr_plan(rd->encoding, g_settings.hdr, rd->shader_type, rd->family,
+                                  gamma_in != nullptr ? gamma_in->value : g_settings.hdr.gamma);
+    }
+    if (!drive_params(*rd, plan.driven, err))
+    {
+        set_error(*rd, err);
+        return;
+    }
+
     // The back buffer texture behind `rtv`, with its size and format.
     const resource target = dev->get_resource_from_view(rtv);
     if (target.handle == 0)
@@ -624,8 +738,7 @@ void on_begin_effects(effect_runtime *runtime, command_list *cmd_list, resource_
     // Take a snapshot: a copy of the frame as the game drew it, made before anything draws
     // over it. The renderer reads the low resolution picture from it, and the grid detector
     // analyses it.
-    std::string err;
-    if (!rd->renderer.snapshot(cmd_list, target, err))
+    if (!rd->renderer.snapshot(cmd_list, target, err, rd->encoding))
     {
         set_error(*rd, err);
         return;
@@ -673,7 +786,8 @@ void on_begin_effects(effect_runtime *runtime, command_list *cmd_list, resource_
 
     // Extract the low resolution picture, run the preset on it and write the result over the
     // grid's rectangle of the back buffer. Pixels outside the rectangle are left as they are.
-    if (!rd->renderer.render(cmd_list, runtime->get_command_queue(), grid, rd->chain, target, rd->frame++, err))
+    if (!rd->renderer.render(cmd_list, runtime->get_command_queue(), grid, rd->chain, target, rd->frame++, err,
+                             rd->encoding != hdr::Encoding::none ? &plan : nullptr))
     {
         set_error(*rd, err);
         return;
@@ -899,11 +1013,106 @@ void draw_resolution(RuntimeData &rd)
         save_settings();
 }
 
+// Draws the overlay's "HDR" section, shown while the game's output is HDR: what the output
+// and the shader are, what the game's picture holds, the brightness values the conversions
+// need (hdr.h), and how SDR shaders are treated. Writes the settings to ReShade.ini when one
+// changed. Like the resolution, they apply to every game window.
+void draw_hdr(RuntimeData &rd)
+{
+    hdr::Settings &h = g_settings.hdr;
+    bool changed = false;
+    // One brightness field, applied when the user leaves it or lets go of its + or - button:
+    // half-typed numbers would flash. Until then `pending` holds its value.
+    static std::map<ImGuiID, float> pending;
+    auto nits = [&changed](const char *label, float &value, const char *help) {
+        const ImGuiID id = ImGui::GetID(label);
+        const auto edit = pending.find(id);
+        float v = edit != pending.end() ? edit->second : value;
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::InputFloat(label, &v, 10.0f, 50.0f, "%.0f");
+        if (ImGui::IsItemActive())
+            pending[id] = v;
+        else if (edit != pending.end())
+        {
+            pending.erase(edit);
+            if (v != value)
+            {
+                value = std::clamp(v, 80.0f, 10000.0f);
+                changed = true;
+            }
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", help);
+    };
+    // One choice out of several, on one line.
+    auto choice = [&changed](const char *id, int value, std::initializer_list<const char *> names) {
+        ImGui::PushID(id);
+        int i = 0;
+        for (const char *name : names)
+        {
+            if (i > 0)
+                ImGui::SameLine();
+            changed |= ImGui::RadioButton(name, &value, i++);
+        }
+        ImGui::PopID();
+        return value;
+    };
+
+    const char *shader = "made for SDR";
+    if (rd.shader_type == hdr::ShaderType::hdr10)
+        shader = rd.family == hdr::Family::megatron_v1   ? "makes HDR (Megatron v1)"
+                 : rd.family == hdr::Family::megatron_v2 ? "makes HDR (Megatron v2)"
+                 : rd.family == hdr::Family::adamant     ? "makes HDR (Adamant)"
+                                                         : "makes HDR";
+    ImGui::Text("Output: %s   Shader: %s", rd.encoding == hdr::Encoding::scrgb ? "scRGB" : "HDR10",
+                rd.chain.ready() ? shader : "none");
+
+    ImGui::TextUnformatted("Picture from the game:");
+    h.picture = hdr::Picture(choice("picture", int(h.picture), {"HDR", "SDR", "SDR, linear"}));
+    if (h.picture != hdr::Picture::hdr)
+        ImGui::TextWrapped("For games that ReShade AutoHDR switched to HDR. Turn the AutoHDR effect off in ReShade, "
+                           "or the picture is converted twice.");
+    nits("Game peak brightness (nits)", h.peak,
+         "Use the same value as in the game or HDR mod. Brighter parts are limited to it.");
+    if (h.picture == hdr::Picture::hdr)
+        nits("Game paper white (nits)", h.white, "Use the same value as in the game or HDR mod.");
+    // Stored as 0 while it follows the game's paper white.
+    float output_white = h.output_white > 0 ? h.output_white : h.white;
+    const float before = output_white;
+    nits("Output white (nits)", output_white,
+         "Paper white after the shader. Raise it to make up for the light the mask and scanlines take.");
+    if (output_white != before)
+        h.output_white = output_white == h.white ? 0 : output_white;
+
+    // An SDR picture already fits the shader, so there is nothing to choose.
+    if (rd.shader_type == hdr::ShaderType::sdr && h.picture == hdr::Picture::hdr)
+    {
+        ImGui::TextUnformatted("SDR shader conversion:");
+        h.sdr_curve = choice("curve", h.sdr_curve ? 1 : 0, {"Linear (like RetroArch)", "Curve"}) != 0;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Linear keeps scanlines and masks at their right strength. Curve shows the shader a "
+                              "brighter picture, but highlights lose more light to them.");
+    }
+    if (ImGui::TreeNode("Advanced"))
+    {
+        ImGui::TextUnformatted("SDR gamma:");
+        const bool other = h.gamma != 2.4f && h.gamma != 2.2f; // typed into ReShade.ini
+        const int gamma = choice("gamma", other ? 2 : h.gamma == 2.2f ? 1 : 0, {"2.4 (like RetroArch)", "2.2"});
+        h.gamma = gamma == 0 ? 2.4f : gamma == 1 ? 2.2f : h.gamma;
+        ImGui::TextUnformatted("Shader output:");
+        h.shader_output = choice("output", h.shader_output, {"Auto", "SDR", "HDR10"});
+        ImGui::TreePop();
+    }
+    if (changed)
+        save_settings();
+}
+
 // Saves the current slider values into the companion .slangp. `target` is the preset on the
 // companion's #reference line. The file is rewritten as a reference to `target` plus every
 // parameter whose current value differs from its value in `target`: values saved earlier
 // are kept (they still differ), and parameters left at the preset's value stay out of the
-// file. The rewritten file has a new modification time, so the next frame
+// file. Parameters the add-on sets on HDR outputs are saved with the user's own value.
+// The rewritten file has a new modification time, so the next frame
 // compiles it again. On failure, sets rd.action_error.
 void save_parameters(RuntimeData &rd, const fs::path &target)
 {
@@ -914,8 +1123,8 @@ void save_parameters(RuntimeData &rd, const fs::path &target)
         set_action_error(rd, "Not saved: could not read " + utf8_from_path(target) + ": " + err);
         return;
     }
-    if (!write_companion(rd.companion, target, reference_relative(target), param_overrides(rd.chain.params(), base),
-                         err))
+    if (!write_companion(rd.companion, target, reference_relative(target),
+                         param_overrides(with_values(rd.chain.params(), rd.user_values), base), err))
     {
         set_action_error(rd, "Not saved: " + err);
         return;
@@ -936,16 +1145,19 @@ void draw_parameters(RuntimeData &rd)
         ImGui::TextDisabled("No shader loaded.");
         return;
     }
-    const std::vector<ShaderParam> params = rd.chain.params();
+    const std::vector<ShaderParam> params = with_values(rd.chain.params(), rd.user_values);
     if (params.empty())
         ImGui::TextDisabled("This preset has no parameters.");
     // Parameters whose range is empty get no slider. A moved slider is snapped to the
     // parameter's step and applied to the chain. Hovering shows the parameter's internal
     // name and its saved value (the value in the .slangp, or the shader's default).
+    // Parameters the add-on sets while the output is HDR show the user's value, greyed out.
     for (const ShaderParam &p : params)
     {
         float v = p.value;
+        const bool driven = rd.user_values.count(p.name) != 0;
         ImGui::PushID(p.name.c_str());
+        ImGui::BeginDisabled(driven);
         if (p.maximum > p.minimum && ImGui::SliderFloat(p.description.c_str(), &v, p.minimum, p.maximum, "%.4f"))
         {
             if (p.step > 0.0f)
@@ -954,7 +1166,10 @@ void draw_parameters(RuntimeData &rd)
             if (!rd.chain.set_param(p.name, v, err))
                 set_action_error(rd, p.name + ": " + err);
         }
-        if (ImGui::IsItemHovered())
+        ImGui::EndDisabled();
+        if (driven && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s: set by the HDR section", p.name.c_str());
+        else if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s (saved value %g)", p.name.c_str(), p.initial);
         ImGui::PopID();
     }
@@ -976,7 +1191,7 @@ void draw_parameters(RuntimeData &rd)
 
 // Draws the add-on's window in ReShade's overlay for `runtime`: the selected ReShade preset,
 // the RetroArch shader attached to it, any error or the current status, and the "Shader",
-// "Game resolution" and "Shader parameters" sections. ReShade calls it every frame while
+// "Game resolution", "HDR" (on HDR outputs) and "Shader parameters" sections. ReShade calls it every frame while
 // the overlay is open.
 void draw_overlay(effect_runtime *runtime)
 {
@@ -1005,6 +1220,8 @@ void draw_overlay(effect_runtime *runtime)
         draw_shader_picker(*rd);
     if (ImGui::CollapsingHeader("Game resolution"))
         draw_resolution(*rd);
+    if (rd->encoding != hdr::Encoding::none && ImGui::CollapsingHeader("HDR", ImGuiTreeNodeFlags_DefaultOpen))
+        draw_hdr(*rd);
     if (ImGui::CollapsingHeader("Shader parameters"))
         draw_parameters(*rd);
 }
